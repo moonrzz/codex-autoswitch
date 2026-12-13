@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Codex 自动切号助手</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" aria-label="主导航">
+      <div class="sidebar-top">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect width="36" height="36" rx="10" fill="url(#brand-bg)" />
+              <rect x="0.75" y="0.75" width="34.5" height="34.5" rx="9.25" stroke="rgba(255,255,255,0.12)" stroke-width="1.5" />
+              <path d="M11 14.5C11 11.4624 13.4624 9 16.5 9H22.5" stroke="#38BDF8" stroke-width="2.2" stroke-linecap="round" />
+              <path d="M20 6.5L23.5 9L20 11.5" stroke="#38BDF8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M25 21.5C25 24.5376 22.5376 27 19.5 27H13.5" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" />
+              <path d="M16 24.5L12.5 27L16 29.5" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+              <circle cx="18" cy="18" r="3" fill="#F8FAFC" />
+              <defs>
+                <linearGradient id="brand-bg" x1="0" y1="0" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#172235" />
+                  <stop offset="1" stop-color="#0D1422" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <div class="brand-name">Codex 切号助手</div>
+            <div class="brand-meta">
+              <span class="pill pill-direct">直连无代理</span>
+              <span id="app-version" class="version-tag tabular"></span>
+            </div>
+          </div>
+        </div>
+
+        <nav class="nav-list" role="tablist" aria-label="功能视图">
+          <button class="nav-item active" data-view="overview" role="tab" aria-selected="true">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="7" height="9" rx="1.5" />
+                <rect x="14" y="3" width="7" height="5" rx="1.5" />
+                <rect x="14" y="12" width="7" height="9" rx="1.5" />
+                <rect x="3" y="16" width="7" height="5" rx="1.5" />
+              </svg>
+            </span>
+            <span class="nav-label">号池总览</span>
+            <span id="nav-badge-pool" class="nav-badge tabular">0/0</span>
+          </button>
+
+          <button class="nav-item" data-view="threads" role="tab" aria-selected="false">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                <path d="M8 10h8" />
+                <path d="M8 14h5" />
+              </svg>
+            </span>
+            <span class="nav-label">会话监控</span>
+            <span id="nav-badge-threads" class="nav-badge tabular">0</span>
+          </button>
+
+          <button class="nav-item" data-view="logs" role="tab" aria-selected="false">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="4 17 10 11 4 5" />
+                <line x1="12" y1="19" x2="20" y2="19" />
+              </svg>
+            </span>
+            <span class="nav-label">运行日志</span>
+          </button>
+
+          <button class="nav-item" data-view="settings" role="tab" aria-selected="false">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
+            </span>
+            <span class="nav-label">风控设置</span>
+            <span id="nav-dirty-dot" class="dirty-dot hidden" title="有未保存的设置更改"></span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="status-panel">
+          <div class="status-row">
+            <span id="footer-cockpit-dot" class="status-dot dot-muted"></span>
+            <span class="status-key">Cockpit</span>
+            <span id="footer-cockpit-text" class="status-val">连接中</span>
+          </div>
+          <div class="status-row">
+            <span id="footer-desktop-dot" class="status-dot dot-muted"></span>
+            <span class="status-key">Desktop</span>
+            <span id="footer-desktop-text" class="status-val tabular">检测中</span>
+          </div>
+        </div>
+
+        <button id="theme-toggle-btn" class="theme-toggle" type="button" title="切换深色 / 浅色主题">
+          <span id="theme-toggle-icon" class="theme-icon" aria-hidden="true"></span>
+          <span id="theme-toggle-label">浅色模式</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-stage">
+      <!-- Connecting / Demo Notice Banner -->
+      <div id="bridge-banner" class="bridge-banner hidden" role="status">
+        <span class="spinner-xs" aria-hidden="true"></span>
+        <span id="bridge-banner-text">正在连接本地桌面服务，请稍候…</span>
+      </div>
+
+      <!-- VIEW 1: Overview & Account Pool -->
+      <section id="view-overview" class="view active" aria-labelledby="overview-title">
+        <h1 id="overview-title" class="sr-only">号池总览</h1>
+
+        <!-- Top Control Banner -->
+        <div class="hero-banner" id="hero-banner">
+          <div class="hero-left">
+            <div class="watcher-indicator">
+              <span id="watcher-dot" class="pulse-dot dot-muted"></span>
+              <div class="watcher-copy">
+                <div class="watcher-title-row">
+                  <span id="watcher-title" class="watcher-title">自动守护未启动</span>
+                  <span id="hero-active-pill" class="active-account-pill hidden"></span>
+                </div>
+                <div id="watcher-subtitle" class="watcher-subtitle tabular">
+                  被动只读监听本地状态 · 零代理直连 OpenAI
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="hero-right">
+            <label class="dryrun-pill" title="演练模式下仅记录拟切号流程，不执行真实切号与续聊">
+              <input type="checkbox" id="hero-dryrun-toggle" />
+              <span class="mini-switch" aria-hidden="true"></span>
+              <span>演练模式</span>
+            </label>
+
+            <button id="watcher-toggle-btn" class="btn btn-primary btn-cta" type="button">
+              <span id="watcher-btn-icon" class="btn-icon" aria-hidden="true"></span>
+              <span id="watcher-btn-label">启动自动守护</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 3 Crisp Summary KPI Cards -->
+        <div class="kpi-grid">
+          <!-- Card 1: Pool Summary -->
+          <article class="card kpi-card">
+            <div class="kpi-header">
+              <span class="kpi-label">自动切号号池</span>
+              <span id="kpi-pool-mode-badge" class="pill pill-neutral">全部自动纳入</span>
+            </div>
+            <div class="kpi-body">
+              <div class="kpi-primary tabular">
+                <span id="kpi-pool-selected">0</span>
+                <span class="kpi-slash">/</span>
+                <span id="kpi-pool-total" class="kpi-total">0</span>
+                <span class="kpi-unit">已入池</span>
+              </div>
+              <div class="kpi-sub tabular" id="kpi-pool-combined">
+                可用 5h 额度合计 0%
+              </div>
+            </div>
+          </article>
+
+          <!-- Card 2: Current Account 5h Quota -->
+          <article class="card kpi-card kpi-card-ring">
+            <div class="kpi-ring-content">
+              <div class="kpi-header">
+                <span class="kpi-label">当前账号 5h 额度</span>
+                <span id="kpi-current-plan" class="pill pill-neutral hidden">Plus</span>
+              </div>
+              <div class="kpi-email" id="kpi-current-email">未检测到绑定账号</div>
+              <div class="kpi-sub tabular" id="kpi-current-reset">等待 Cockpit 同步</div>
+            </div>
+            <div class="ring-wrap" aria-hidden="true">
+              <svg class="progress-ring" viewBox="0 0 64 64">
+                <circle class="ring-track" cx="32" cy="32" r="26" />
+                <circle id="kpi-ring-bar" class="ring-bar ring-healthy" cx="32" cy="32" r="26" />
+              </svg>
+              <span id="kpi-ring-text" class="ring-text tabular">--%</span>
+            </div>
+          </article>
+
+          <!-- Card 3: Risk Control & Switch Status -->
+          <article class="card kpi-card">
+            <div class="kpi-header">
+              <span class="kpi-label">风控与切号状态</span>
+              <span id="kpi-breaker-badge" class="pill pill-healthy">正常</span>
+            </div>
+            <div class="kpi-body">
+              <div class="kpi-primary tabular">
+                <span class="kpi-prefix">近 1 小时切号</span>
+                <span id="kpi-switches-hour">0</span>
+                <span class="kpi-slash">/</span>
+                <span id="kpi-switches-max" class="kpi-total">3</span>
+              </div>
+              <div class="kpi-sub tabular" id="kpi-risk-meta">
+                暂无切号记录 · 冷却就绪
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <!-- Cockpit Account Pool Panel -->
+        <section class="card pool-panel" aria-label="Cockpit Tools 账号池">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <div class="panel-title-row">
+                <h2 class="panel-title">Cockpit Tools 账号池</h2>
+                <span id="sync-status-pill" class="sync-pill hidden">
+                  <span class="spinner-xs"></span> 同步中
+                </span>
+              </div>
+              <p id="pool-sync-subtitle" class="panel-subtitle tabular">
+                每 30s 自动同步本地缓存 · 零额外 API 请求 · 上次同步 --
+              </p>
+            </div>
+
+            <div class="panel-actions">
+              <button id="btn-sync-now" class="btn btn-secondary" type="button" title="仅读取 Cockpit 本地缓存，不发起任何外部 API 请求">
+                <span class="btn-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                    <path d="M3 3v5h5" />
+                    <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                    <path d="M16 16h5v5" />
+                  </svg>
+                </span>
+                <span>立即同步</span>
+              </button>
+
+              <button id="btn-refresh-pool" class="btn btn-secondary" type="button" title="仅对已入池账号按需发起一次实时额度刷新（内置 60s 全局冷却防风控）">
+                <span class="btn-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                  </svg>
+                </span>
+                <span>刷新池内额度</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="pool-toolbar">
+            <div class="pool-batch-group">
+              <span class="toolbar-caption">快速勾选</span>
+              <button id="btn-pool-all" class="btn btn-ghost btn-sm" type="button">全选</button>
+              <button id="btn-pool-usable" class="btn btn-ghost btn-sm" type="button">仅选可用</button>
+              <button id="btn-pool-clear" class="btn btn-ghost btn-sm" type="button">清空</button>
+            </div>
+
+            <label class="pool-mode-toggle" title="开启后自动将所有 Cockpit 账号纳入候选池；关闭则仅使用手动勾选的账号">
+              <span class="toggle-text">自动纳入新号</span>
+              <input type="checkbox" id="toggle-auto-include" />
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+
+          <div id="pool-empty-warning" class="inline-alert alert-amber hidden">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+            <span>当前处于手动勾选模式且号池为空，自动切号已安全暂停。请勾选至少 1 个备用账号。</span>
+          </div>
+
+          <div id="accounts-container" class="accounts-list">
+            <!-- Populated dynamically -->
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW 2: Codex Threads -->
+      <section id="view-threads" class="view" aria-labelledby="threads-title">
+        <div class="view-header">
+          <div>
+            <h1 id="threads-title" class="view-title">会话监控</h1>
+            <p class="view-subtitle">只读监听本地 ~/.codex 主用户会话状态（自动过滤子代理线程）</p>
+          </div>
+          <div class="view-header-actions">
+            <div class="env-pills">
+              <span id="pill-codex-cli" class="pill pill-neutral">codex.exe 检测中</span>
+              <span id="pill-codex-uri" class="pill pill-neutral">codex:// 检测中</span>
+            </div>
+            <button id="btn-refresh-threads" class="btn btn-secondary btn-sm" type="button">
+              <span class="btn-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                  <path d="M3 3v5h5" />
+                  <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                  <path d="M16 16h5v5" />
+                </svg>
+              </span>
+              <span>刷新状态</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="threads-container" class="threads-list">
+          <!-- Populated dynamically -->
+        </div>
+      </section>
+
+      <!-- VIEW 3: Live Logs & Switch History -->
+      <section id="view-logs" class="view" aria-labelledby="logs-title">
+        <div class="view-header">
+          <div>
+            <h1 id="logs-title" class="view-title">运行日志与切号历史</h1>
+            <p id="logs-path-subtitle" class="view-subtitle tabular">脱敏运行日志（绝不记录明文 Token 或完整邮箱）</p>
+          </div>
+          <div class="view-header-actions">
+            <div class="segmented" role="tablist" aria-label="日志视图切换">
+              <button class="seg-btn active" data-log-tab="live" role="tab" aria-selected="true">实时日志</button>
+              <button class="seg-btn" data-log-tab="history" role="tab" aria-selected="false">
+                切号历史 <span id="history-count-badge" class="seg-count tabular">0</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Logs Pane -->
+        <div id="logs-pane-live" class="card logs-card">
+          <div class="logs-toolbar">
+            <div class="filter-pills" role="group" aria-label="日志级别过滤">
+              <button class="filter-pill active" data-level="ALL" type="button">ALL</button>
+              <button class="filter-pill" data-level="INFO" type="button">INFO</button>
+              <button class="filter-pill" data-level="WARNING" type="button">WARNING</button>
+              <button class="filter-pill" data-level="ERROR" type="button">ERROR</button>
+            </div>
+            <div class="logs-actions">
+              <label class="autoscroll-check">
+                <input type="checkbox" id="logs-autoscroll" checked />
+                <span>自动滚动</span>
+              </label>
+              <button id="btn-logs-refresh" class="btn btn-ghost btn-sm" type="button">刷新</button>
+              <button id="btn-logs-clear" class="btn btn-ghost btn-sm" type="button">清空显示</button>
+              <button id="btn-logs-open-dir" class="btn btn-secondary btn-sm" type="button">打开日志目录</button>
+            </div>
+          </div>
+          <div id="logs-terminal" class="logs-terminal tabular" aria-live="polite">
+            <div class="logs-empty">等待日志流…</div>
+          </div>
+        </div>
+
+        <!-- Switch History Pane -->
+        <div id="logs-pane-history" class="card history-card hidden">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>账号切换</th>
+                  <th>关联会话</th>
+                  <th>状态</th>
+                  <th>原因 / 详情</th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody">
+                <!-- Populated dynamically -->
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: Settings -->
+      <section id="view-settings" class="view" aria-labelledby="settings-title">
+        <div class="view-header">
+          <div>
+            <h1 id="settings-title" class="view-title">风控与运行设置</h1>
+            <p class="view-subtitle">保存后自动热更新至后台守护与同步任务，配置持久化到 config.json</p>
+          </div>
+        </div>
+
+        <form id="settings-form" class="settings-grid" novalidate>
+          <!-- Group 1: Risk Control & Switching Strategy -->
+          <div class="card settings-card">
+            <div class="settings-card-head">
+              <h2>防风控与切号策略</h2>
+              <p>通过合理冷却、随机抖动与频率上限降低切号特征</p>
+            </div>
+
+            <div class="field-grid">
+              <label class="field">
+                <span class="field-label">切号前冷却 (秒)</span>
+                <input type="number" step="1" min="0" name="cooldown_before_switch_sec" class="input tabular" />
+                <span class="field-hint">检测到 5h 限额后先等待基础冷却时间</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">随机抖动上限 (秒)</span>
+                <input type="number" step="1" min="0" name="cooldown_jitter_sec" class="input tabular" />
+                <span class="field-hint">附加随机延迟，避免固定节拍</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">最小切号间隔 (秒)</span>
+                <input type="number" step="10" min="0" name="min_switch_interval_sec" class="input tabular" />
+                <span class="field-hint">两次自动切号之间必须间隔的最小秒数</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">每小时最多切号次数</span>
+                <input type="number" step="1" min="1" max="20" name="max_switches_per_hour" class="input tabular" />
+                <span class="field-hint">达到上限后暂停自动切换直到窗口回落</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">候选号最低 5h 额度 (%)</span>
+                <input type="number" step="1" min="0" max="100" name="min_candidate_hourly_percent" class="input tabular" />
+                <span class="field-hint">低于该阈值的账号不会被选为切号目标</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">候选号最低 7d 额度 (%)</span>
+                <input type="number" step="1" min="0" max="100" name="min_candidate_weekly_percent" class="input tabular" />
+                <span class="field-hint">防止切入每周额度见底的账号</span>
+              </label>
+
+              <label class="field field-full">
+                <span class="field-label">切号前按需刷新候选数</span>
+                <input type="number" step="1" min="0" max="10" name="refresh_top_candidates" class="input tabular" />
+                <span class="field-hint">仅在真正触发切号前刷新排名前 N 的候选号（0 表示纯用缓存）</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Group 2: Sync, Continuation & Window Behavior -->
+          <div class="card settings-card">
+            <div class="settings-card-head">
+              <h2>同步、续跑与窗口行为</h2>
+              <p>控制本地缓存同步节拍、原生续聊与系统托盘行为</p>
+            </div>
+
+            <div class="field-grid">
+              <label class="field field-full">
+                <span class="field-label">续跑提示词</span>
+                <input type="text" name="continue_prompt" class="input" placeholder="继续" />
+                <span class="field-hint">切号完成后通过原生 codex queue 自动提交的续聊指令</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">Cockpit 自动同步间隔 (秒)</span>
+                <input type="number" step="5" min="5" name="cockpit_sync_interval_sec" class="input tabular" />
+                <span class="field-hint">仅读取本地缓存，零额外外部请求</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">会话监控轮询间隔 (秒)</span>
+                <input type="number" step="0.5" min="0.5" name="poll_interval_sec" class="input tabular" />
+                <span class="field-hint">被动只读扫描 ~/.codex 本地日志的频率</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">空闲自动预切阈值 (%)</span>
+                <input type="number" step="1" min="0" max="100" name="proactive_switch_only_percent" class="input tabular" placeholder="留空关闭" />
+                <span class="field-hint">无运行中任务且 5h 余量 ≤ 阈值时静默预切</span>
+              </label>
+
+              <div class="field">
+                <span class="field-label">界面主题</span>
+                <div class="theme-segmented" role="radiogroup" aria-label="界面主题">
+                  <button type="button" class="theme-opt" data-theme-value="dark">深色</button>
+                  <button type="button" class="theme-opt" data-theme-value="light">浅色</button>
+                </div>
+                <input type="hidden" name="ui_theme" value="dark" />
+                <span class="field-hint">实时生效并持久化保存</span>
+              </div>
+            </div>
+
+            <div class="switch-list">
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">切号后自动重启 Codex Desktop</span>
+                  <span class="switch-desc">通知 Cockpit 自动拉起新账号对应的桌面端进程</span>
+                </div>
+                <input type="checkbox" name="launch_desktop_on_switch" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">关闭窗口时最小化到系统托盘</span>
+                  <span class="switch-desc">保持后台守护继续运行，可从右下角托盘图标随时恢复</span>
+                </div>
+                <input type="checkbox" name="minimize_to_tray" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">唤醒续聊时聚焦目标会话窗口</span>
+                  <span class="switch-desc">默认后台静默唤醒不抢焦点，开启后会前台切换到该线程</span>
+                </div>
+                <input type="checkbox" name="focus_thread_window" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+          </div>
+        </form>
+
+        <!-- Sticky Bottom Save Bar -->
+        <div class="settings-savebar" id="settings-savebar">
+          <div class="savebar-status">
+            <span id="savebar-dot" class="status-dot dot-muted"></span>
+            <span id="savebar-text">配置已是最新状态</span>
+          </div>
+          <div class="savebar-actions">
+            <button id="btn-settings-reset" class="btn btn-ghost" type="button">恢复默认</button>
+            <button id="btn-settings-discard" class="btn btn-secondary hidden" type="button">放弃更改</button>
+            <button id="btn-settings-save" class="btn btn-primary" type="button" disabled>保存配置</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Custom Modal Root -->
+  <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-title" class="modal-title">确认操作</h3>
+        <button id="modal-close-btn" class="icon-btn" type="button" aria-label="关闭弹窗">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-root" class="toast-stack" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

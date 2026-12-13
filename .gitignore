@@ -1,0 +1,28 @@
+# Runtime state, logs & user local config (never commit personal data)
+config.json
+data/
+logs/
+*.log
+*.pid
+*.lock
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

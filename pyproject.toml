@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codex-autoswitch"
+version = "0.1.0"
+description = "Zero-proxy Codex Desktop auto account switcher and native continuation assistant powered by Cockpit Tools"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "moonrzz" }]
+keywords = ["codex", "openai", "cockpit-tools", "automation", "windows", "desktop"]
+dependencies = []
+
+[project.optional-dependencies]
+gui = [
+    "pywebview>=5.0",
+    "pystray>=0.19.5",
+    "Pillow>=10.0.0",
+]
+build = [
+    "pyinstaller>=6.0",
+]
+
+[project.scripts]
+codex-autoswitch = "codex_autoswitch.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["codex_autoswitch*"]
+
+[tool.setuptools.package-data]
+"codex_autoswitch.gui" = ["web/*"]
