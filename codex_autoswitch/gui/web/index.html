@@ -511,9 +511,18 @@
               <label class="switch-row">
                 <div class="switch-copy">
                   <span class="switch-title">唤醒续聊时聚焦目标会话窗口</span>
-                  <span class="switch-desc">默认后台静默唤醒不抢焦点，开启后会前台切换到该线程</span>
+                  <span class="switch-desc">开启后切号完成会自动前台跳转到主会话线程</span>
                 </div>
                 <input type="checkbox" name="focus_thread_window" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">同时续跑所有被中断对话</span>
+                  <span class="switch-desc">并行运行多个对话时，切号后为所有限额或被重启中断的对话自动发送继续</span>
+                </div>
+                <input type="checkbox" name="continue_all_interrupted_threads" />
                 <span class="switch-track" aria-hidden="true"></span>
               </label>
             </div>

@@ -49,6 +49,7 @@ class AppConfig:
     wake_retry_interval_sec: float = 6.0
     queue_drain_timeout_sec: float = 20.0
     focus_thread_window: bool = True
+    continue_all_interrupted_threads: bool = True
     codex_home: str = ""
     cockpit_cli_path: str = ""
     codex_cli_path: str = ""
@@ -89,6 +90,7 @@ class AppConfig:
         self.wake_retry_interval_sec = max(0.5, float(self.wake_retry_interval_sec))
         self.queue_drain_timeout_sec = max(1.0, float(self.queue_drain_timeout_sec))
         self.focus_thread_window = bool(self.focus_thread_window)
+        self.continue_all_interrupted_threads = bool(self.continue_all_interrupted_threads)
         self.codex_home = str(self.codex_home or "").strip()
         self.cockpit_cli_path = str(self.cockpit_cli_path or "").strip()
         self.codex_cli_path = str(self.codex_cli_path or "").strip()

@@ -195,6 +195,7 @@
       excluded_account_ids: [],
       launch_desktop_on_switch: true,
       focus_thread_window: true,
+      continue_all_interrupted_threads: true,
       pool_mode: "manual",
       cockpit_sync_interval_sec: 30.0,
       minimize_to_tray: true,
@@ -1274,7 +1275,8 @@
     "prefer_reset_credits",
     "launch_desktop_on_switch",
     "minimize_to_tray",
-    "focus_thread_window"
+    "focus_thread_window",
+    "continue_all_interrupted_threads"
   ];
 
   function populateSettingsForm(cfg) {

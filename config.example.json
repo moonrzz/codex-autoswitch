@@ -23,6 +23,7 @@
   "wake_retry_interval_sec": 6.0,
   "queue_drain_timeout_sec": 20.0,
   "focus_thread_window": true,
+  "continue_all_interrupted_threads": true,
   "codex_home": "",
   "cockpit_cli_path": "",
   "codex_cli_path": "",

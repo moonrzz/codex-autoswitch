@@ -563,6 +563,107 @@ class TestAutoSwitchDaemon(unittest.TestCase):
         self.assertTrue(wake_out["success"])
         self.assertTrue(wake_out["enqueued"])
 
+    def test_continues_both_simultaneous_limited_threads(self) -> None:
+        daemon = self._make_daemon()
+        thread_b_uuid = "11111111-2222-3333-4444-555555555555"
+        ev_a = self._sample_event("turn_a_1")
+        ev_b = LimitEvent(
+            thread_id=thread_b_uuid,
+            turn_id="turn_b_1",
+            rollout_path=self.tmp_path / "rollout_b.jsonl",
+            cwd=r"E:\work",
+            title="Concurrent Thread B",
+            completed_at=self.now + 3.0,
+            error_code="usage_limit_exceeded",
+            error_message="5h limit",
+        )
+        # First scan sees both A and B; post-cooldown re-scan returns no additional new events.
+        self.monitor.find_new_limit_events.side_effect = [[ev_a, ev_b], []]
+        self.monitor.list_recent_user_threads.return_value = []
+
+        res = daemon.run_once(dry_run=False)
+        self.assertEqual(res["action"], "switched")
+        self.assertEqual(len(res["continued_threads"]), 2)
+        self.assertTrue(res["continue_result"]["success"])
+        self.assertEqual(self.continuer.continue_thread.call_count, 2)
+        # Primary thread uses config.focus_thread_window; secondary thread wakes silently (focus=False).
+        first_call = self.continuer.continue_thread.call_args_list[0]
+        second_call = self.continuer.continue_thread.call_args_list[1]
+        self.assertEqual(first_call.args[0], THREAD_UUID)
+        self.assertEqual(first_call.kwargs["focus"], self.config.focus_thread_window)
+        self.assertEqual(second_call.args[0], thread_b_uuid)
+        self.assertFalse(second_call.kwargs["focus"])
+
+    def test_continues_thread_that_hits_limit_during_cooldown_and_running_thread(self) -> None:
+        daemon = self._make_daemon()
+        thread_b_uuid = "11111111-2222-3333-4444-555555555555"
+        thread_c_uuid = "22222222-3333-4444-5555-666666666666"
+        ev_a = self._sample_event("turn_a_1")
+        ev_b_late = LimitEvent(
+            thread_id=thread_b_uuid,
+            turn_id="turn_b_late",
+            rollout_path=self.tmp_path / "rollout_b.jsonl",
+            cwd=r"E:\work",
+            title="Late Cooldown Limit",
+            completed_at=self.now + 12.0,
+            error_code="usage_limit_exceeded",
+            error_message="5h limit",
+        )
+        running_c = ThreadActivity(
+            thread_id=thread_c_uuid,
+            rollout_path=self.tmp_path / "rollout_c.jsonl",
+            cwd=r"E:\work",
+            title="Still Running Thread C",
+            updated_at=self.now + 14.0,
+            is_running=True,
+            last_turn_id="turn_c_running",
+        )
+        stale_running = ThreadActivity(
+            thread_id="33333333-4444-5555-6666-777777777777",
+            rollout_path=self.tmp_path / "rollout_stale.jsonl",
+            cwd=r"E:\work",
+            title="Stale Zombie",
+            updated_at=self.now - 500.0,  # > 180s stale -> must be ignored
+            is_running=True,
+            last_turn_id="turn_stale",
+        )
+        # First scan sees only A; post-cooldown re-scan sees B.
+        self.monitor.find_new_limit_events.side_effect = [[ev_a], [ev_b_late]]
+        self.monitor.list_recent_user_threads.return_value = [running_c, stale_running]
+
+        res = daemon.run_once(dry_run=False)
+        self.assertEqual(res["action"], "switched")
+        continued_ids = [item["thread_id"] for item in res["continued_threads"]]
+        self.assertEqual(continued_ids, [THREAD_UUID, thread_b_uuid, thread_c_uuid])
+        self.assertTrue(self.state.is_processed(thread_b_uuid, "turn_b_late"))
+
+    def test_continue_all_disabled_only_continues_primary_thread(self) -> None:
+        cfg = AppConfig(
+            cooldown_before_switch_sec=0.0,
+            cooldown_jitter_sec=0.0,
+            continue_all_interrupted_threads=False,
+        )
+        daemon = self._make_daemon(config=cfg)
+        thread_b_uuid = "11111111-2222-3333-4444-555555555555"
+        ev_a = self._sample_event("turn_a_1")
+        ev_b = LimitEvent(
+            thread_id=thread_b_uuid,
+            turn_id="turn_b_1",
+            rollout_path=self.tmp_path / "rollout_b.jsonl",
+            cwd=r"E:\work",
+            title="Sibling",
+            completed_at=self.now + 3.0,
+            error_code="usage_limit_exceeded",
+            error_message="5h limit",
+        )
+        self.monitor.find_new_limit_events.side_effect = [[ev_a, ev_b], []]
+        res = daemon.run_once(dry_run=False)
+        self.assertEqual(res["action"], "switched")
+        self.assertEqual(self.continuer.continue_thread.call_count, 1)
+        self.assertEqual(self.continuer.continue_thread.call_args.args[0], THREAD_UUID)
+        # Sibling is STILL marked processed so it never causes a spurious second switch.
+        self.assertTrue(self.state.is_processed(thread_b_uuid, "turn_b_1"))
+
 
 if __name__ == "__main__":
     unittest.main()

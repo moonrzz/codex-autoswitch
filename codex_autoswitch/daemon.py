@@ -9,7 +9,7 @@ import time
 from dataclasses import asdict
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from .cockpit import (
     AccountQuota,
@@ -349,6 +349,164 @@ class AutoSwitchDaemon:
             self._wait_interruptible(delay)
         return delay
 
+    def _collect_continue_targets(
+        self,
+        primary_event: LimitEvent,
+        sibling_events: Sequence[LimitEvent],
+        *,
+        dry_run: bool,
+        max_threads: int = 5,
+    ) -> tuple[list[dict[str, Any]], list[LimitEvent]]:
+        """Collect all user threads that should receive a continuation message after switching.
+
+        Captures:
+        1. The triggering `primary_event` thread.
+        2. Any `sibling_events` that also hit 5h limit on the old account.
+        3. Any additional `usage_limit_exceeded` events that arrived during cooldown.
+        4. Any other user threads still `is_running=True` right before Desktop restarts.
+        """
+        targets: list[dict[str, Any]] = [
+            {
+                "thread_id": primary_event.thread_id,
+                "rollout_path": primary_event.rollout_path,
+                "turn_id": primary_event.turn_id,
+                "reason": "usage_limit_exceeded",
+            }
+        ]
+        seen_threads: set[str] = {primary_event.thread_id}
+        all_siblings: list[LimitEvent] = list(sibling_events or [])
+        seen_event_keys: set[str] = {
+            self.state.make_turn_key(primary_event.thread_id, primary_event.turn_id)
+        }
+        for sib in all_siblings:
+            seen_event_keys.add(self.state.make_turn_key(sib.thread_id, sib.turn_id))
+
+        # Re-scan after cooldown so sibling threads that hit 5h limit during cooldown are caught
+        # both for suppression (preventing a second switch) and for multi-thread continuation.
+        if not dry_run:
+            try:
+                processed_keys = self.state.get_processed_turn_keys() | seen_event_keys
+                since_epoch = self._get_effective_since_epoch()
+                extra_events = self.monitor.find_new_limit_events(since_epoch, processed_keys) or []
+            except Exception as exc:
+                self.logger.debug("Post-cooldown limit re-scan failed: %s", exc)
+                extra_events = []
+            for extra in extra_events:
+                ek = self.state.make_turn_key(extra.thread_id, extra.turn_id)
+                if ek not in seen_event_keys:
+                    seen_event_keys.add(ek)
+                    all_siblings.append(extra)
+
+        if not bool(getattr(self.config, "continue_all_interrupted_threads", True)):
+            return targets, all_siblings
+
+        for sib in all_siblings:
+            if len(targets) >= max_threads:
+                break
+            if sib.thread_id not in seen_threads:
+                seen_threads.add(sib.thread_id)
+                targets.append(
+                    {
+                        "thread_id": sib.thread_id,
+                        "rollout_path": sib.rollout_path,
+                        "turn_id": sib.turn_id,
+                        "reason": "usage_limit_exceeded",
+                    }
+                )
+
+        # Snapshot user threads still actively running right before Desktop is restarted.
+        if len(targets) < max_threads:
+            try:
+                recent_threads = self.monitor.list_recent_user_threads(limit=10) or []
+            except Exception as exc:
+                self.logger.debug("Pre-switch running thread snapshot failed: %s", exc)
+                recent_threads = []
+            snapshot_now = float(self._time_fn())
+            for th in recent_threads:
+                if len(targets) >= max_threads:
+                    break
+                if not bool(getattr(th, "is_running", False)):
+                    continue
+                if th.thread_id in seen_threads:
+                    continue
+                # Guard against stale historical rows: only include recently active running threads.
+                updated_at = getattr(th, "updated_at", None)
+                if updated_at is not None and (snapshot_now - float(updated_at)) > 180.0:
+                    continue
+                seen_threads.add(th.thread_id)
+                targets.append(
+                    {
+                        "thread_id": th.thread_id,
+                        "rollout_path": getattr(th, "rollout_path", None),
+                        "turn_id": getattr(th, "last_turn_id", None),
+                        "reason": "interrupted_running",
+                    }
+                )
+
+        return targets, all_siblings
+
+    def _continue_affected_threads(
+        self,
+        targets: Sequence[dict[str, Any]],
+        *,
+        since_epoch: float,
+        dry_run: bool,
+    ) -> tuple[ContinueResult, list[dict[str, Any]]]:
+        """Enqueue and natively wake all affected threads (focus primary only; wake siblings silently)."""
+        if len(targets) > 1:
+            self.logger.info(
+                "%sContinuing %d affected threads after switch: %s",
+                "[DRY-RUN] " if dry_run else "",
+                len(targets),
+                ", ".join(f"{t['thread_id']}({t['reason']})" for t in targets),
+            )
+
+        per_thread: list[dict[str, Any]] = []
+        raw_results: list[ContinueResult] = []
+        for idx, target in enumerate(targets):
+            if idx > 0 and not dry_run:
+                # Brief breather between consecutive thread wakes to avoid Desktop app-server contention.
+                self._sleep_fn(0.8)
+            focus_flag = bool(self.config.focus_thread_window) if idx == 0 else False
+            res = self.continuer.continue_thread(
+                target["thread_id"],
+                target["rollout_path"],
+                target["turn_id"],
+                since_epoch=since_epoch,
+                dry_run=dry_run,
+                focus=focus_flag,
+            )
+            raw_results.append(res)
+            per_thread.append(
+                {
+                    "thread_id": target["thread_id"],
+                    "turn_id": target["turn_id"],
+                    "reason": target["reason"],
+                    "success": bool(res.success),
+                    "detail": res.detail,
+                }
+            )
+
+        if len(raw_results) == 1:
+            return raw_results[0], per_thread
+
+        ok_count = sum(1 for r in raw_results if r.success)
+        total = len(raw_results)
+        failed_ids = [item["thread_id"] for item in per_thread if not item["success"]]
+        if ok_count == total:
+            detail = f"All {total}/{total} affected threads continued successfully"
+        else:
+            detail = f"{ok_count}/{total} affected threads continued (failed: {', '.join(failed_ids)})"
+        agg = ContinueResult(
+            success=(ok_count == total),
+            enqueued=any(r.enqueued for r in raw_results),
+            wake_attempts=sum(r.wake_attempts for r in raw_results),
+            drained=all(r.drained for r in raw_results),
+            turn_started=all(r.turn_started for r in raw_results),
+            detail=detail,
+        )
+        return agg, per_thread
+
     def _handle_limit_event(
         self,
         event: LimitEvent,
@@ -427,22 +585,28 @@ class AutoSwitchDaemon:
             self.logger.info("Watcher stop requested during cooldown; aborting switch to %s", target_label)
             return {"action": "cancelled", "reason": "watcher_stopped", "thread_id": event.thread_id}
         old_pids = set((self._get_pids_fn() or {}).get("app_server_pids", []) or [])
+        continue_targets, all_siblings = self._collect_continue_targets(
+            event,
+            sibling_events or [],
+            dry_run=dry_run,
+        )
 
         if dry_run:
             self._dry_run_processed.add(turn_key)
-            cont_res = self.continuer.continue_thread(
-                event.thread_id,
-                event.rollout_path,
-                event.turn_id,
+            for sib in all_siblings:
+                self._dry_run_processed.add(self.state.make_turn_key(sib.thread_id, sib.turn_id))
+            cont_res, continued_threads = self._continue_affected_threads(
+                continue_targets,
                 since_epoch=now,
                 dry_run=True,
             )
             self.logger.info(
-                "[DRY-RUN] Would switch %s -> %s (launch=%s) and continue thread %s",
+                "[DRY-RUN] Would switch %s -> %s (launch=%s) and continue %d thread(s): %s",
                 status.bound_account_id,
                 target_label,
                 self.config.launch_desktop_on_switch,
-                event.thread_id,
+                len(continue_targets),
+                ", ".join(t["thread_id"] for t in continue_targets),
             )
             return {
                 "action": "dry_run_switch",
@@ -453,6 +617,7 @@ class AutoSwitchDaemon:
                 "turn_id": event.turn_id,
                 "cooldown_sec": cooldown_sec,
                 "continue_result": asdict(cont_res),
+                "continued_threads": continued_threads,
             }
 
         # Real switch path
@@ -489,7 +654,7 @@ class AutoSwitchDaemon:
         # Account-1 failures on other threads cannot trigger a spurious second switch.
         self.state.mark_processed(turn_key)
         self._no_candidate_backoff.pop(turn_key, None)
-        for sib in sibling_events or []:
+        for sib in all_siblings:
             sib_key = self.state.make_turn_key(sib.thread_id, sib.turn_id)
             self.state.mark_processed(
                 sib_key,
@@ -508,10 +673,8 @@ class AutoSwitchDaemon:
             ready = True
 
         if ready:
-            cont_res = self.continuer.continue_thread(
-                event.thread_id,
-                event.rollout_path,
-                event.turn_id,
+            cont_res, continued_threads = self._continue_affected_threads(
+                continue_targets,
                 since_epoch=since_epoch,
                 dry_run=False,
             )
@@ -524,6 +687,16 @@ class AutoSwitchDaemon:
                 turn_started=False,
                 detail="Codex Desktop did not become ready before desktop_ready_timeout_sec",
             )
+            continued_threads = [
+                {
+                    "thread_id": t["thread_id"],
+                    "turn_id": t["turn_id"],
+                    "reason": t["reason"],
+                    "success": False,
+                    "detail": cont_res.detail,
+                }
+                for t in continue_targets
+            ]
 
         self.state.record_switch(
             from_account_id=status.bound_account_id,
@@ -549,6 +722,7 @@ class AutoSwitchDaemon:
             "turn_id": event.turn_id,
             "desktop_ready": ready,
             "continue_result": asdict(cont_res),
+            "continued_threads": continued_threads,
         }
 
     def _get_effective_since_epoch(self) -> float:
