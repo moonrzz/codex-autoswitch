@@ -32,6 +32,7 @@ class AppConfig:
     max_switches_per_hour: int = 3
     min_candidate_hourly_percent: int = 15
     min_candidate_weekly_percent: int = 10
+    prefer_reset_credits: bool = True
     refresh_top_candidates: int = 2
     continue_prompt: str = "继续"
     proactive_switch_only_percent: Optional[int] = None
@@ -62,6 +63,7 @@ class AppConfig:
         self.max_switches_per_hour = max(1, int(self.max_switches_per_hour))
         self.min_candidate_hourly_percent = max(0, min(100, int(self.min_candidate_hourly_percent)))
         self.min_candidate_weekly_percent = max(0, min(100, int(self.min_candidate_weekly_percent)))
+        self.prefer_reset_credits = bool(self.prefer_reset_credits)
         self.refresh_top_candidates = max(0, int(self.refresh_top_candidates))
         self.continue_prompt = str(self.continue_prompt or "继续")
         if isinstance(self.proactive_switch_only_percent, str) and not self.proactive_switch_only_percent.strip():

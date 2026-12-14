@@ -253,6 +253,36 @@ class TestSelectBestCandidate(unittest.TestCase):
         assert chosen is not None
         self.assertEqual(chosen[0].id, "acc_b")
 
+    def test_prefers_reset_credits_over_higher_quota_when_enabled(self) -> None:
+        quotas = {
+            "acc_a": _make_quota("acc_a", 100, 100, credits=0),
+            "acc_b": _make_quota("acc_b", 60, 50, credits=1),
+            "acc_c": _make_quota("acc_c", 10, 100, credits=3),  # below hourly threshold -> still rejected
+        }
+        chosen = select_best_candidate(self.accounts, quotas, "acc_current", self.config)
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen[0].id, "acc_b")
+
+        # Among two eligible accounts that both have reset credits and equal 5h quota,
+        # higher reset credits (+2) beats (+1) even with lower weekly %.
+        quotas_tie = {
+            "acc_a": _make_quota("acc_a", 100, 95, credits=0),
+            "acc_b": _make_quota("acc_b", 100, 80, credits=1),
+            "acc_c": _make_quota("acc_c", 100, 50, credits=2),
+        }
+        chosen_tie = select_best_candidate(self.accounts, quotas_tie, "acc_current", self.config)
+        self.assertIsNotNone(chosen_tie)
+        assert chosen_tie is not None
+        self.assertEqual(chosen_tie[0].id, "acc_c")
+
+        # When prefer_reset_credits is disabled, pure 5h -> 7d quota ordering applies.
+        cfg_no_prefer = AppConfig(prefer_reset_credits=False)
+        chosen_off = select_best_candidate(self.accounts, quotas, "acc_current", cfg_no_prefer)
+        self.assertIsNotNone(chosen_off)
+        assert chosen_off is not None
+        self.assertEqual(chosen_off[0].id, "acc_a")
+
 
 class TestConfigStateAndDiscovery(unittest.TestCase):
     def test_config_roundtrip_and_unknown_keys(self) -> None:

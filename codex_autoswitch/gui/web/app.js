@@ -187,6 +187,7 @@
       max_switches_per_hour: 4,
       min_candidate_hourly_percent: 15,
       min_candidate_weekly_percent: 10,
+      prefer_reset_credits: true,
       refresh_top_candidates: 2,
       continue_prompt: "继续",
       proactive_switch_only_percent: null,
@@ -1270,6 +1271,7 @@
   ];
 
   const SETTINGS_BOOL_FIELDS = [
+    "prefer_reset_credits",
     "launch_desktop_on_switch",
     "minimize_to_tray",
     "focus_thread_window"

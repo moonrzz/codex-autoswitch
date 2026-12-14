@@ -413,12 +413,13 @@ class AutoSwitchDaemon:
         target_acc, target_quota = selected
         target_label = f"{target_acc.id} ({mask_email(target_acc.email)})"
         self.logger.info(
-            "Detected 5h limit on thread %s (turn %s). Selected target %s (5h=%s%%, 7d=%s%%)",
+            "Detected 5h limit on thread %s (turn %s). Selected target %s (5h=%s%%, 7d=%s%%, reset_credits=%d)",
             event.thread_id,
             event.turn_id,
             target_label,
             getattr(target_quota.hourly, "remaining_percent", "?") if target_quota.hourly else "?",
             getattr(target_quota.weekly, "remaining_percent", "?") if target_quota.weekly else "?",
+            int(getattr(target_quota, "reset_credits_available", 0) or 0),
         )
 
         cooldown_sec = self._apply_anti_risk_cooldown(dry_run=dry_run)

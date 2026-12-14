@@ -433,6 +433,17 @@
                 <span class="field-hint">仅在真正触发切号前刷新排名前 N 的候选号（0 表示纯用缓存）</span>
               </label>
             </div>
+
+            <div class="switch-list">
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">优先切有重置额的号</span>
+                  <span class="switch-desc">满足最低额度阈值时，优先选择带可用重置额（+N 重置额）的账号</span>
+                </div>
+                <input type="checkbox" name="prefer_reset_credits" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
           </div>
 
           <!-- Group 2: Sync, Continuation & Window Behavior -->

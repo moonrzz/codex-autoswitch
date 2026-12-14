@@ -326,13 +326,23 @@ def _meets_quota_threshold(
     return True
 
 
-def _candidate_rank_key(account: CockpitAccount, quota: AccountQuota) -> tuple[int, int, int, int, str]:
+def _candidate_rank_key(
+    account: CockpitAccount,
+    quota: AccountQuota,
+    *,
+    prefer_reset_credits: bool = True,
+) -> tuple[int, int, int, int, int, str]:
     hourly_pct = quota.hourly.remaining_percent if quota.hourly and quota.hourly.remaining_percent is not None else -1
     weekly_pct = quota.weekly.remaining_percent if quota.weekly and quota.weekly.remaining_percent is not None else -1
     credits = int(quota.reset_credits_available or 0)
     reset_at = quota.hourly.reset_at if quota.hourly and quota.hourly.reset_at is not None else 0
-    # Higher percentages, higher reset credits, later reset_at preferred; stable tie-break by id.
-    return (hourly_pct, weekly_pct, credits, reset_at, account.id)
+    if prefer_reset_credits:
+        # Eligible accounts with reset credits (>0) ALWAYS outrank 0-credit accounts;
+        # within the same tier, prefer higher 5h quota, then more reset credits, then higher 7d quota.
+        has_reset_credits = 1 if credits > 0 else 0
+        return (has_reset_credits, hourly_pct, credits, weekly_pct, reset_at, account.id)
+    # Fallback: higher 5h/7d percentages first, then reset credits.
+    return (0, hourly_pct, weekly_pct, credits, reset_at, account.id)
 
 
 def is_quota_eligible(
@@ -381,7 +391,11 @@ def select_best_candidate(
             assert q is not None
             cached_eligible.append((acc, q))
 
-    cached_eligible.sort(key=lambda pair: _candidate_rank_key(pair[0], pair[1]), reverse=True)
+    prefer_reset = bool(getattr(config, "prefer_reset_credits", True))
+    cached_eligible.sort(
+        key=lambda pair: _candidate_rank_key(pair[0], pair[1], prefer_reset_credits=prefer_reset),
+        reverse=True,
+    )
 
     # Fast path: no on-demand refresh requested.
     if refresh_fn is None or config.refresh_top_candidates <= 0:
@@ -419,5 +433,8 @@ def select_best_candidate(
     if not refreshed_eligible:
         return None
 
-    refreshed_eligible.sort(key=lambda pair: _candidate_rank_key(pair[0], pair[1]), reverse=True)
+    refreshed_eligible.sort(
+        key=lambda pair: _candidate_rank_key(pair[0], pair[1], prefer_reset_credits=prefer_reset),
+        reverse=True,
+    )
     return refreshed_eligible[0]
