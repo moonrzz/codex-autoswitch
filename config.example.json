@@ -32,7 +32,7 @@
   "degradation_enabled": true,
   "degradation_target_model": "gpt-6.3-astra",
   "degradation_reasoning_effort": "low",
-  "degradation_cache_ttl_min": 1440,
+  "degradation_cache_ttl_min": 0,
   "degradation_check_after_switch": true,
   "degradation_avoid_degraded": true,
   "degradation_scan_delay_sec": 8.0,

@@ -11,11 +11,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from .cockpit import CockpitClient, CockpitError, mask_email
+from .cockpit import CockpitClient, CockpitError, detect_cockpit_mode, mask_email
 from .codex_monitor import CodexMonitor
 from .config import AppConfig, load_config
 from .daemon import AutoSwitchDaemon, configure_logging, run_doctor
-from .degradation import CodexFingerprintProber, FingerprintAssetManager, ModelDialStatusClient
+from .degradation import (
+    CockpitAccessLogAttributor,
+    CodexFingerprintProber,
+    FingerprintAssetManager,
+    ModelDialStatusClient,
+)
 from .discovery import find_cockpit_cli, find_codex_cli, resolve_codex_home
 from .native_continue import NativeContinuer, validate_thread_uuid
 from .state import AlreadyRunningError, StateStore
@@ -259,6 +264,79 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     target_model = str(args.model or config.degradation_target_model or "gpt-6.3-astra").strip()
     effort = str(args.effort or config.degradation_reasoning_effort or "low").strip().lower()
 
+    mode_st = detect_cockpit_mode(resolve_codex_home(config.codex_home))
+    use_gateway = bool(args.via_gateway) or (mode_st.mode == "api_gateway")
+
+    if use_gateway:
+        attributor = CockpitAccessLogAttributor(logger=logger)
+        max_rounds = max(2, int(args.max_rounds or 6))
+        goal = None if args.sweep else 1
+        evicted_ids: list[str] = []
+        cockpit_cli = find_cockpit_cli(config.cockpit_cli_path)
+        cockpit_client = CockpitClient(cockpit_cli) if (cockpit_cli is not None and cockpit_cli.exists()) else None
+
+        def _on_scored(aid: str, rec: dict[str, Any]) -> None:
+            if not args.no_save:
+                try:
+                    StateStore(state_file).record_account_health(aid, rec)
+                except Exception as exc:
+                    logger.warning("Failed to persist account health: %s", exc)
+            if (
+                rec.get("verdict") == "mismatch"
+                and cockpit_client is not None
+                and config.api_pool_auto_sync
+                and config.api_pool_remove_excluded
+                and not args.no_save
+            ):
+                try:
+                    members = cockpit_client.list_api_service_members()
+                    if aid in set(members):
+                        cockpit_client.remove_api_service_members([aid])
+                        evicted_ids.append(aid)
+                except Exception as exc:
+                    logger.warning("Failed to auto-evict %s from API pool: %s", aid, exc)
+
+        sweep_res = prober.probe_via_api_gateway(
+            attributor,
+            target_model=target_model,
+            reasoning_effort=effort,
+            source="cli_api_gateway",
+            max_rounds=max_rounds,
+            target_accounts_goal=goal,
+            on_account_scored=_on_scored,
+        )
+        scored_map = sweep_res.get("scored_accounts") or {}
+        if args.json:
+            print(
+                json.dumps(
+                    {"mode": "api_gateway", "evicted_from_api_pool": evicted_ids, **sweep_res},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"=== Codex API Gateway Degradation Probe ({target_model}) ===")
+            print(
+                f"  Rounds:    {sweep_res.get('rounds_sent', 0)} sent | "
+                f"attributed={sweep_res.get('attributed_turns', 0)} | "
+                f"scored={len(scored_map)}"
+            )
+            for aid, rec in scored_map.items():
+                print(
+                    f"  - {aid}: verdict={rec.get('verdict')} top1={rec.get('predicted_label') or '-'} "
+                    f"rank={rec.get('target_rank')} upstream={rec.get('gateway_upstream_model') or '-'} "
+                    f"probes={rec.get('probes_used')}/{rec.get('probes_sent')}"
+                )
+            if evicted_ids:
+                print(f"  Auto-Evicted from API Pool: {', '.join(evicted_ids)}")
+            if sweep_res.get("stop_reason"):
+                print(f"  Note:      {sweep_res.get('stop_reason')}")
+        if not scored_map:
+            return 1
+        if any(r.get("verdict") == "mismatch" for r in scored_map.values()):
+            return 2
+        return 0
+
     bound_id: Optional[str] = None
     cockpit_cli = find_cockpit_cli(config.cockpit_cli_path)
     if cockpit_cli is not None and cockpit_cli.exists():
@@ -349,10 +427,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_wake.add_argument("--dry-run", action="store_true", help="Simulate without writing queue or opening URI")
     p_wake.set_defaults(func=_cmd_wake)
 
-    p_probe = sub.add_parser("probe", help="Run local offline degradation fingerprint probe on the current Codex account")
+    p_probe = sub.add_parser("probe", help="Run local offline degradation fingerprint probe (auto-supports API gateway mode)")
     _add_common(p_probe)
     p_probe.add_argument("--model", default=None, help="Target model slug (defaults to config.degradation_target_model)")
     p_probe.add_argument("--effort", default=None, help="Reasoning effort for probe (default: low)")
+    p_probe.add_argument("--via-gateway", action="store_true", help="Force non-disruptive probe via Cockpit local API gateway + SQLite attribution")
+    p_probe.add_argument("--sweep", action="store_true", help="In API gateway mode, sweep multiple accounts up to --max-rounds")
+    p_probe.add_argument("--max-rounds", type=int, default=6, help="Max probe rounds in API gateway mode (default: 6)")
     p_probe.add_argument("--no-save", action="store_true", help="Do not persist result to state.json")
     p_probe.add_argument("--json", action="store_true", help="Output JSON")
     p_probe.set_defaults(func=_cmd_probe)

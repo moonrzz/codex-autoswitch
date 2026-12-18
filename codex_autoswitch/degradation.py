@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -710,6 +711,213 @@ class ProbeTurnResult:
     reasoning_tokens: int = 0
     elapsed_sec: float = 0.0
     error: Optional[str] = None
+    thread_id: Optional[str] = None
+
+
+def extract_codex_exec_thread_id(stdout: str) -> Optional[str]:
+    """Extract the ephemeral thread UUID emitted by `codex exec --json`."""
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            evt = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(evt, dict):
+            continue
+        if str(evt.get("type") or "") == "thread.started":
+            tid = str(evt.get("thread_id") or "").strip()
+            if tid:
+                return tid
+    return None
+
+
+class CockpitAccessLogAttributor:
+    """Strictly read-only SQLite attributor for Cockpit's local API gateway request logs.
+
+    Maps each ephemeral `codex exec --json` probe turn (`thread_id`) to the exact
+    Cockpit `account_id` and `upstream_model` that served the request without
+    reading emails, credentials, or modifying the database.
+    """
+
+    def __init__(
+        self,
+        db_path: Optional[Union[Path, str]] = None,
+        *,
+        cockpit_data_dir: Optional[Union[Path, str]] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+        logger: Optional[logging.Logger] = None,
+    ) -> None:
+        if db_path is not None:
+            self.db_path = Path(db_path)
+        else:
+            base = Path(cockpit_data_dir) if cockpit_data_dir else (Path.home() / ".antigravity_cockpit")
+            self.db_path = base / "codex_local_access_logs.sqlite"
+        self._sleep_fn = sleep_fn or time.sleep
+        self.logger = logger or logging.getLogger("codex_autoswitch")
+
+    def is_available(self) -> bool:
+        return self.db_path.is_file()
+
+    def _connect_ro(self) -> sqlite3.Connection:
+        uri = f"file:{self.db_path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+        except sqlite3.Error:
+            pass
+        return conn
+
+    @staticmethod
+    def _row_to_attr(row: tuple[Any, ...], matched_by: str) -> dict[str, Any]:
+        return {
+            "log_id": int(row[0]) if row[0] is not None else None,
+            "timestamp_ms": int(row[1]) if row[1] is not None else None,
+            "request_id": str(row[2] or ""),
+            "account_id": str(row[3] or "").strip(),
+            "requested_model": str(row[4] or "").strip() or None,
+            "upstream_model": str(row[5] or "").strip() or None,
+            "gateway_mode": str(row[6] or "").strip() or None,
+            "success": bool(row[7]) if row[7] is not None else None,
+            "http_status": int(row[8]) if row[8] is not None else None,
+            "output_tokens": int(row[9]) if row[9] is not None else None,
+            "matched_by": matched_by,
+        }
+
+    def _query_once(
+        self,
+        *,
+        thread_id: Optional[str],
+        started_at: float,
+        target_model: str,
+        output_tokens: int,
+        exclude_request_ids: set[str],
+    ) -> Optional[dict[str, Any]]:
+        if not self.db_path.is_file():
+            return None
+        tid = str(thread_id or "").strip()
+        conn = self._connect_ro()
+        try:
+            cur = conn.cursor()
+
+            # Priority 1: exact client_thread_id / client_session_id via request_diagnostics
+            if tid:
+                try:
+                    cur.execute(
+                        """
+                        SELECT l.id, l.timestamp, l.request_id, l.account_id, l.requested_model,
+                               l.upstream_model, l.gateway_mode, l.success, l.http_status, l.output_tokens
+                        FROM request_diagnostics d
+                        JOIN request_logs l ON l.request_id = d.request_id
+                        WHERE (d.client_thread_id = ? OR d.client_session_id = ?)
+                          AND l.account_id IS NOT NULL AND l.account_id != ''
+                        ORDER BY l.id DESC
+                        LIMIT 5
+                        """,
+                        (tid, tid),
+                    )
+                    for row in cur.fetchall():
+                        req_id = str(row[2] or "")
+                        if req_id and req_id in exclude_request_ids:
+                            continue
+                        return self._row_to_attr(row, "diagnostics_thread_id")
+                except sqlite3.Error:
+                    pass
+
+                # Priority 2: exact client_thread_id via request_display_summaries
+                try:
+                    cur.execute(
+                        """
+                        SELECT l.id, l.timestamp, l.request_id, l.account_id, l.requested_model,
+                               l.upstream_model, l.gateway_mode, l.success, l.http_status, l.output_tokens
+                        FROM request_display_summaries s
+                        JOIN request_logs l ON l.id = s.log_id
+                        WHERE s.client_thread_id = ?
+                          AND l.account_id IS NOT NULL AND l.account_id != ''
+                        ORDER BY l.id DESC
+                        LIMIT 5
+                        """,
+                        (tid,),
+                    )
+                    for row in cur.fetchall():
+                        req_id = str(row[2] or "")
+                        if req_id and req_id in exclude_request_ids:
+                            continue
+                        return self._row_to_attr(row, "summary_thread_id")
+                except sqlite3.Error:
+                    pass
+
+            # Priority 3: unambiguous narrow time-window + model + exact output_tokens fallback
+            if output_tokens > 0 and target_model:
+                since_ms = int((float(started_at) - 3.0) * 1000.0)
+                try:
+                    cur.execute(
+                        """
+                        SELECT id, timestamp, request_id, account_id, requested_model,
+                               upstream_model, gateway_mode, success, http_status, output_tokens
+                        FROM request_logs
+                        WHERE timestamp >= ?
+                          AND LOWER(COALESCE(requested_model, model_id, '')) = LOWER(?)
+                          AND output_tokens = ?
+                          AND account_id IS NOT NULL AND account_id != ''
+                        ORDER BY id DESC
+                        LIMIT 10
+                        """,
+                        (since_ms, str(target_model).strip(), int(output_tokens)),
+                    )
+                    rows = [
+                        r
+                        for r in cur.fetchall()
+                        if not (str(r[2] or "") and str(r[2] or "") in exclude_request_ids)
+                    ]
+                    distinct_accounts = {str(r[3]).strip() for r in rows if str(r[3] or "").strip()}
+                    if len(rows) >= 1 and len(distinct_accounts) == 1:
+                        return self._row_to_attr(rows[0], "token_window_fallback")
+                except sqlite3.Error:
+                    pass
+            return None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def attribute_turn(
+        self,
+        *,
+        thread_id: Optional[str],
+        started_at: float,
+        target_model: str,
+        output_tokens: int = 0,
+        exclude_request_ids: Optional[set[str]] = None,
+        retry_attempts: int = 6,
+        retry_delay_sec: float = 0.25,
+        stop_event: Optional[threading.Event] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Lookup the Cockpit account_id that handled one probe turn (with brief WAL flush retry)."""
+        excluded = set(exclude_request_ids or set())
+        attempts = max(1, int(retry_attempts))
+        for idx in range(attempts):
+            try:
+                found = self._query_once(
+                    thread_id=thread_id,
+                    started_at=started_at,
+                    target_model=target_model,
+                    output_tokens=int(output_tokens or 0),
+                    exclude_request_ids=excluded,
+                )
+                if found is not None and found.get("account_id"):
+                    return found
+            except sqlite3.Error as exc:
+                self.logger.debug("Read-only Cockpit log attribution retry %d: %s", idx + 1, exc)
+            if idx + 1 < attempts:
+                if stop_event is not None:
+                    if stop_event.wait(timeout=max(0.05, float(retry_delay_sec))):
+                        return None
+                else:
+                    self._sleep_fn(max(0.05, float(retry_delay_sec)))
+        return None
 
 
 def parse_codex_exec_jsonl(stdout: str, fallback_text: str = "") -> tuple[str, int, int, Optional[str]]:
@@ -770,7 +978,7 @@ class CodexFingerprintProber:
         turn_runner: Optional[Callable[..., ProbeTurnResult]] = None,
         scorer_fn: Optional[Callable[..., dict[str, Any]]] = None,
         time_fn: Optional[Callable[[], float]] = None,
-        per_probe_timeout_sec: float = 90.0,
+        per_probe_timeout_sec: float = 150.0,
     ) -> None:
         self.codex_cli = Path(codex_cli)
         self.asset_manager = asset_manager
@@ -789,14 +997,18 @@ class CodexFingerprintProber:
         reasoning_effort: str,
         prompt: str,
         stop_event: Optional[threading.Event] = None,
+        use_user_config: bool = False,
     ) -> ProbeTurnResult:
         if self._turn_runner is not None:
-            return self._turn_runner(
-                target_model=target_model,
-                reasoning_effort=reasoning_effort,
-                prompt=prompt,
-                stop_event=stop_event,
-            )
+            runner_kwargs: dict[str, Any] = {
+                "target_model": target_model,
+                "reasoning_effort": reasoning_effort,
+                "prompt": prompt,
+                "stop_event": stop_event,
+            }
+            if use_user_config:
+                runner_kwargs["use_user_config"] = True
+            return self._turn_runner(**runner_kwargs)
 
         effort = str(reasoning_effort or "low").strip().lower()
         if effort not in _ALLOWED_EFFORTS:
@@ -809,24 +1021,44 @@ class CodexFingerprintProber:
                 str(self.codex_cli),
                 "exec",
                 "--ephemeral",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "-s",
-                "read-only",
-                "-C",
-                tmp_dir,
-                "-m",
-                str(target_model),
-                "-c",
-                f'model_reasoning_effort="{effort}"',
-                "-c",
-                'approval_policy="never"',
-                "-o",
-                str(out_file),
-                "--json",
-                prompt,
             ]
+            if not use_user_config:
+                cmd.append("--ignore-user-config")
+            cmd.extend(
+                [
+                    "--ignore-rules",
+                    "--skip-git-repo-check",
+                    "-s",
+                    "read-only",
+                    "-C",
+                    tmp_dir,
+                    "-m",
+                    str(target_model),
+                    "-c",
+                    f'model_reasoning_effort="{effort}"',
+                    "-c",
+                    'approval_policy="never"',
+                ]
+            )
+            if use_user_config:
+                cmd.extend(
+                    [
+                        "-c",
+                        "mcp_servers={}",
+                        "-c",
+                        "plugins={}",
+                        "-c",
+                        'web_search="disabled"',
+                    ]
+                )
+            cmd.extend(
+                [
+                    "-o",
+                    str(out_file),
+                    "--json",
+                    prompt,
+                ]
+            )
             env = os.environ.copy()
             if self.codex_home is not None:
                 env["CODEX_HOME"] = str(self.codex_home)
@@ -915,6 +1147,7 @@ class CodexFingerprintProber:
                     pass
 
             text, out_tok, reas_tok, json_err = parse_codex_exec_jsonl(stdout, fallback_text)
+            thread_id = extract_codex_exec_thread_id(stdout)
             nums = parse_probe_numbers(text)
 
             err_msg = json_err
@@ -928,6 +1161,7 @@ class CodexFingerprintProber:
                 reasoning_tokens=reas_tok,
                 elapsed_sec=elapsed,
                 error=err_msg,
+                thread_id=thread_id,
             )
 
     def _score(self, outputs: list[dict[str, Any]], target_model: str) -> dict[str, Any]:
@@ -1037,8 +1271,31 @@ class CodexFingerprintProber:
             scored = self._score(outputs, target)
 
         finished_at = float(self._time_fn())
-        elapsed = round(max(0.0, finished_at - started_at), 2)
+        return self._build_health_record(
+            turns=turns,
+            scored=scored,
+            target_model=target,
+            reasoning_effort=effort,
+            started_at=started_at,
+            finished_at=finished_at,
+            source=source,
+        )
 
+    @staticmethod
+    def _build_health_record(
+        *,
+        turns: Sequence[ProbeTurnResult],
+        scored: dict[str, Any],
+        target_model: str,
+        reasoning_effort: str,
+        started_at: float,
+        finished_at: float,
+        source: str,
+        extra: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        elapsed = round(max(0.0, float(finished_at) - float(started_at)), 2)
+        total_output_tokens = sum(int(t.output_tokens or 0) for t in turns)
+        total_reasoning_tokens = sum(int(t.reasoning_tokens or 0) for t in turns)
         turn_errors = [t.error for t in turns if t.error]
         verdict = str(scored.get("verdict") or "insufficient")
         error_out: Optional[str] = None
@@ -1047,10 +1304,10 @@ class CodexFingerprintProber:
         elif verdict == "not_model":
             error_out = "序列形态不像模型直出（可能被工具/脚本干扰）"
 
-        return {
-            "checked_at": finished_at,
-            "target_model": target,
-            "reasoning_effort": effort,
+        rec: dict[str, Any] = {
+            "checked_at": float(finished_at),
+            "target_model": target_model,
+            "reasoning_effort": reasoning_effort,
             "verdict": verdict,
             "target_rank": scored.get("target_rank"),
             "predicted_model": scored.get("predicted_model"),
@@ -1068,4 +1325,268 @@ class CodexFingerprintProber:
             "engine_mode": scored.get("engine_mode"),
             "source": source,
             "error": error_out,
+        }
+        if extra:
+            rec.update(extra)
+        return rec
+
+    def probe_via_api_gateway(
+        self,
+        attributor: CockpitAccessLogAttributor,
+        *,
+        target_model: str = "gpt-6.3-astra",
+        reasoning_effort: str = "low",
+        source: str = "api_gateway",
+        max_rounds: int = 6,
+        target_accounts_goal: Optional[int] = None,
+        known_pool_ids: Optional[Sequence[str]] = None,
+        skip_already_tested_ids: Optional[set[str]] = None,
+        inter_turn_delay_sec: float = 1.5,
+        stop_event: Optional[threading.Event] = None,
+        on_turn: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_account_scored: Optional[Callable[[str, dict[str, Any]], None]] = None,
+    ) -> dict[str, Any]:
+        """Run non-disruptive probes through Cockpit's active local API gateway.
+
+        Each probe runs as an independent `--ephemeral` `codex exec` using the user's
+        active `~/.codex/config.toml` (no account switching, zero disruption to running
+        API tasks). After each turn, the read-only `CockpitAccessLogAttributor` maps the
+        probe's `thread_id` to the exact `account_id` served by Cockpit's gateway, buckets
+        turns per account, scores offline once 2-3 turns accumulate, and invokes
+        `on_account_scored(aid, record)` immediately so degraded accounts can be evicted
+        from the API pool right away.
+        """
+        target = str(target_model or "gpt-6.3-astra").strip()
+        effort = str(reasoning_effort or "low").strip().lower()
+        rounds_cap = max(2, min(30, int(max_rounds)))
+
+        if self._scorer_fn is None:
+            self.asset_manager.ensure_ready(force_update=False)
+        if not attributor.is_available():
+            raise FileNotFoundError(
+                "未找到 Cockpit 本地 API 网关日志数据库（codex_local_access_logs.sqlite），无法归因账号"
+            )
+
+        buckets: dict[str, dict[str, Any]] = {}
+        scored_results: dict[str, dict[str, Any]] = {}
+        used_request_ids: set[str] = set()
+        pool_set = {str(x).strip() for x in (known_pool_ids or []) if str(x).strip()}
+        skip_set = {str(x).strip() for x in (skip_already_tested_ids or set()) if str(x).strip()}
+
+        rounds_sent = 0
+        attributed_turns = 0
+        unattributed_turns = 0
+        consecutive_errors = 0
+        consecutive_redundant = 0
+        stop_reason: Optional[str] = None
+        fatal_error: Optional[str] = None
+
+        def _emit(payload: dict[str, Any]) -> None:
+            if on_turn is not None:
+                try:
+                    on_turn(payload)
+                except Exception:
+                    pass
+
+        def _finalize_bucket(aid: str, scored_payload: dict[str, Any]) -> dict[str, Any]:
+            b = buckets[aid]
+            finished_at = float(self._time_fn())
+            upstream_models = [m for m in b["upstream_models"] if m]
+            rec = self._build_health_record(
+                turns=b["turns"],
+                scored=scored_payload,
+                target_model=target,
+                reasoning_effort=effort,
+                started_at=b["started_at"],
+                finished_at=finished_at,
+                source=source,
+                extra={
+                    "via_api_gateway": True,
+                    "gateway_upstream_model": upstream_models[-1] if upstream_models else None,
+                    "attributed_by": b["matched_by"][-1] if b["matched_by"] else None,
+                },
+            )
+            b["scored"] = True
+            b["final_result"] = rec
+            scored_results[aid] = rec
+            if on_account_scored is not None:
+                on_account_scored(aid, rec)
+            return rec
+
+        for round_idx in range(1, rounds_cap + 1):
+            if stop_event is not None and stop_event.is_set():
+                stop_reason = "已手动停止抽检"
+                break
+
+            _emit(
+                {
+                    "phase": "probing",
+                    "round": round_idx,
+                    "max_rounds": rounds_cap,
+                    "scored_count": len(scored_results),
+                }
+            )
+            turn_started = float(self._time_fn())
+            turn = self._run_single_probe_turn(
+                target_model=target,
+                reasoning_effort=effort,
+                prompt=PROBE_PROMPT_128,
+                stop_event=stop_event,
+                use_user_config=True,
+            )
+            if turn.error == "cancelled":
+                stop_reason = "已手动停止抽检"
+                break
+            rounds_sent += 1
+
+            if turn.error and turn.parsed_count == 0:
+                consecutive_errors += 1
+                self.logger.warning(
+                    "API gateway probe round %d/%d error: %s",
+                    round_idx,
+                    rounds_cap,
+                    turn.error,
+                )
+                if consecutive_errors >= 2:
+                    fatal_error = turn.error
+                    stop_reason = f"网关探针连续异常：{turn.error}"
+                    break
+                continue
+            consecutive_errors = 0
+
+            attr = attributor.attribute_turn(
+                thread_id=turn.thread_id,
+                started_at=turn_started,
+                target_model=target,
+                output_tokens=turn.output_tokens,
+                exclude_request_ids=used_request_ids,
+                stop_event=stop_event,
+            )
+            if stop_event is not None and stop_event.is_set():
+                stop_reason = "已手动停止抽检"
+                break
+
+            if attr is None or not attr.get("account_id"):
+                unattributed_turns += 1
+                _emit(
+                    {
+                        "phase": "unattributed",
+                        "round": round_idx,
+                        "max_rounds": rounds_cap,
+                        "scored_count": len(scored_results),
+                    }
+                )
+                if unattributed_turns >= 3 and not buckets:
+                    fatal_error = "未能从 Cockpit 本地日志归因到具体账号（请确认 Cockpit API 网关正常运行并已开启日志记录）"
+                    stop_reason = fatal_error
+                    break
+                continue
+
+            attributed_turns += 1
+            aid = str(attr["account_id"]).strip()
+            req_id = str(attr.get("request_id") or "").strip()
+            if req_id:
+                used_request_ids.add(req_id)
+
+            if aid in scored_results or aid in skip_set:
+                consecutive_redundant += 1
+                _emit(
+                    {
+                        "phase": "redundant",
+                        "round": round_idx,
+                        "max_rounds": rounds_cap,
+                        "account_id": aid,
+                        "scored_count": len(scored_results),
+                    }
+                )
+                if consecutive_redundant >= 3:
+                    stop_reason = "网关连续路由至已测账号，自动停止以节省额度"
+                    break
+            else:
+                consecutive_redundant = 0
+                bucket = buckets.setdefault(
+                    aid,
+                    {
+                        "started_at": turn_started,
+                        "turns": [],
+                        "outputs": [],
+                        "upstream_models": [],
+                        "matched_by": [],
+                        "scored": False,
+                        "last_scored": None,
+                        "final_result": None,
+                    },
+                )
+                bucket["turns"].append(turn)
+                bucket["outputs"].append({"text": turn.text, "expected_count": PROBE_EXPECTED_COUNT})
+                if attr.get("upstream_model"):
+                    bucket["upstream_models"].append(str(attr["upstream_model"]))
+                if attr.get("matched_by"):
+                    bucket["matched_by"].append(str(attr["matched_by"]))
+
+                _emit(
+                    {
+                        "phase": "attributed",
+                        "round": round_idx,
+                        "max_rounds": rounds_cap,
+                        "account_id": aid,
+                        "bucket_count": len(bucket["outputs"]),
+                        "scored_count": len(scored_results),
+                    }
+                )
+
+                if len(bucket["outputs"]) >= 2:
+                    scored = self._score(bucket["outputs"], target)
+                    bucket["last_scored"] = scored
+                    need_followup = len(bucket["outputs"]) == 2 and (
+                        bool(scored.get("followup_recommended", False))
+                        or (
+                            scored.get("verdict") == "insufficient"
+                            and any(t.parsed_count >= PROBE_MIN_NUMBERS for t in bucket["turns"])
+                        )
+                    )
+                    if (not need_followup) or len(bucket["outputs"]) >= 3 or round_idx >= rounds_cap:
+                        rec = _finalize_bucket(aid, scored)
+                        _emit(
+                            {
+                                "phase": "scored",
+                                "round": round_idx,
+                                "max_rounds": rounds_cap,
+                                "account_id": aid,
+                                "verdict": rec.get("verdict"),
+                                "scored_count": len(scored_results),
+                            }
+                        )
+                        if target_accounts_goal is not None and len(scored_results) >= int(target_accounts_goal):
+                            break
+                        if pool_set and pool_set.issubset(set(scored_results.keys()) | skip_set):
+                            stop_reason = "当前 API 号池内目标账号已全部覆盖"
+                            break
+
+            if round_idx < rounds_cap:
+                delay = max(0.0, float(inter_turn_delay_sec))
+                if delay > 0.0:
+                    if stop_event is not None:
+                        if stop_event.wait(timeout=delay):
+                            stop_reason = "已手动停止抽检"
+                            break
+                    else:
+                        time.sleep(delay)
+
+        # Finalize any bucket that reached >= 2 turns (e.g., waiting for 3rd follow-up when cap hit)
+        for aid, bucket in buckets.items():
+            if not bucket["scored"] and len(bucket["outputs"]) >= 2:
+                scored_payload = bucket.get("last_scored") or self._score(bucket["outputs"], target)
+                _finalize_bucket(aid, scored_payload)
+
+        return {
+            "rounds_sent": rounds_sent,
+            "attributed_turns": attributed_turns,
+            "unattributed_turns": unattributed_turns,
+            "scored_accounts": scored_results,
+            "pending_buckets": {
+                aid: len(b["outputs"]) for aid, b in buckets.items() if not b["scored"]
+            },
+            "stop_reason": stop_reason,
+            "error": fatal_error,
         }

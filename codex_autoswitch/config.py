@@ -58,7 +58,7 @@ class AppConfig:
     degradation_enabled: bool = True
     degradation_target_model: str = "gpt-6.3-astra"
     degradation_reasoning_effort: str = "low"
-    degradation_cache_ttl_min: int = 1440
+    degradation_cache_ttl_min: int = 0
     degradation_check_after_switch: bool = True
     degradation_avoid_degraded: bool = True
     degradation_scan_delay_sec: float = 8.0
@@ -116,7 +116,7 @@ class AppConfig:
         self.degradation_reasoning_effort = (
             effort if effort in ("low", "medium", "high", "xhigh", "default", "none") else "low"
         )
-        self.degradation_cache_ttl_min = max(5, min(10080, int(self.degradation_cache_ttl_min)))
+        self.degradation_cache_ttl_min = max(0, min(43200, int(self.degradation_cache_ttl_min)))
         self.degradation_check_after_switch = bool(self.degradation_check_after_switch)
         self.degradation_avoid_degraded = bool(self.degradation_avoid_degraded)
         self.degradation_scan_delay_sec = max(2.0, min(120.0, float(self.degradation_scan_delay_sec)))

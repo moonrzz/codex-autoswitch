@@ -296,7 +296,7 @@
                     <line x1="12" y1="12" x2="18.36" y2="8.36" />
                   </svg>
                 </span>
-                <span>测当前号</span>
+                <span id="btn-probe-current-label">测当前号</span>
               </button>
 
               <button id="btn-scan-untested" class="btn btn-secondary" type="button" title="一键测试池内尚未测试（或缓存过期/异常）的可用账号，测完自动切回原号">
@@ -667,9 +667,9 @@
               </label>
 
               <label class="field">
-                <span class="field-label">结果缓存有效期 (分钟)</span>
-                <input type="number" step="30" min="5" max="10080" name="degradation_cache_ttl_min" class="input tabular" />
-                <span class="field-hint">默认 1440 分钟（24 小时，适配每天手动测试一次）；有效期内“测未测”会自动跳过</span>
+                <span class="field-label">结果缓存有效期 (分钟，0=永久有效)</span>
+                <input type="number" step="60" min="0" max="43200" name="degradation_cache_ttl_min" class="input tabular" />
+                <span class="field-hint">默认 0（只要不手动重测就一直生效，不会因过期重新放回 API 池）；填正数可设分钟级上限</span>
               </label>
 
               <label class="field">

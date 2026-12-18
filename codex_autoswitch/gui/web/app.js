@@ -1376,25 +1376,46 @@
 
   function renderDegradationProgress(snap) {
     const deg = snap.degradation || {};
+    const cm = snap.cockpit_mode || {};
+    const isApiMode = cm.mode === "api_gateway";
     const busy = Boolean(deg.busy);
     const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
     const usableInPool = accounts.filter(
       (a) => a && a.in_pool && (a.hourly_remaining === null || a.hourly_remaining === undefined || Number(a.hourly_remaining) > 0)
     );
-    const untestedCount = usableInPool.filter((a) => !(a.health && a.health.is_fresh)).length;
-    const allCount = usableInPool.length;
+    const apiPoolAccounts = accounts.filter((a) => a && a.in_api_pool);
+    const apiMemberCount = Number(cm.api_member_count ?? apiPoolAccounts.length ?? 0);
+    const untestedCount = isApiMode
+      ? apiPoolAccounts.filter((a) => !(a.health && a.health.is_fresh)).length
+      : usableInPool.filter((a) => !(a.health && a.health.is_fresh)).length;
+    const allCount = isApiMode ? apiMemberCount : usableInPool.length;
     const canProbe = snap.cockpit_connected && snap.codex_cli_found && state.bridgeReady;
 
     const probeCurBtn = document.getElementById("btn-probe-current");
+    const probeCurLabel = document.getElementById("btn-probe-current-label");
     if (probeCurBtn) {
-      probeCurBtn.disabled = busy || !canProbe || !snap.current_account_id;
+      if (isApiMode) {
+        probeCurBtn.disabled = busy || !canProbe || apiMemberCount === 0;
+        probeCurBtn.title = "通过 Cockpit 本地 API 网关无干扰抽检当前路由账号（不中断运行中任务），只读日志归因，测出降智自动移出 API 池";
+        if (probeCurLabel) probeCurLabel.textContent = "网关抽检";
+      } else {
+        probeCurBtn.disabled = busy || !canProbe || !snap.current_account_id;
+        probeCurBtn.title = "零中断检测当前激活账号是否降智（本地离线 MIT 指纹打分）";
+        if (probeCurLabel) probeCurLabel.textContent = "测当前号";
+      }
     }
 
     const untestedBtn = document.getElementById("btn-scan-untested");
     const untestedLabel = document.getElementById("btn-scan-untested-label");
     if (untestedBtn && untestedLabel) {
       untestedBtn.disabled = busy || !canProbe || untestedCount === 0;
-      untestedLabel.textContent = untestedCount > 0 ? `一键测未测 (${untestedCount})` : "一键测未测";
+      if (isApiMode) {
+        untestedBtn.title = "向本地 API 网关发送无痕探针抽检未测池内号（不中断运行中任务），按 SQLite 日志只读归因，测出降智自动移出 API 池";
+        untestedLabel.textContent = untestedCount > 0 ? `抽检未测池号 (${untestedCount})` : "抽检未测池号";
+      } else {
+        untestedBtn.title = "一键测试池内尚未测试的可用账号，测完自动切回原号";
+        untestedLabel.textContent = untestedCount > 0 ? `一键测未测 (${untestedCount})` : "一键测未测";
+      }
     }
 
     const scanAllBtn = document.getElementById("btn-scan-all");
@@ -1406,7 +1427,13 @@
         scanAllBtn.disabled = !state.bridgeReady;
       } else {
         scanAllBtn.className = "btn btn-secondary";
-        scanAllLabel.textContent = allCount > 0 ? `一键测全部 (${allCount})` : "一键测全部";
+        if (isApiMode) {
+          scanAllBtn.title = "多轮无干扰抽检当前 API 号池（不中断正在进行的任务），只读日志精准归因并自动移出疑似降智账号";
+          scanAllLabel.textContent = allCount > 0 ? `API 池抽检 (${allCount})` : "API 池抽检";
+        } else {
+          scanAllBtn.title = "一键强制重新测试池内全部可用账号是否降智，测完自动切回原号";
+          scanAllLabel.textContent = allCount > 0 ? `一键测全部 (${allCount})` : "一键测全部";
+        }
         scanAllBtn.disabled = !canProbe || allCount === 0;
       }
     }
@@ -1433,7 +1460,8 @@
       textEl.textContent = deg.message || `正在执行指纹测试 (${deg.progress_done || 0}/${deg.progress_total || 1})…`;
       if (nextEl) nextEl.textContent = `目标对照：${deg.target_model || "gpt-6.3-astra"}`;
     } else {
-      textEl.textContent = `上次批量测试：${deg.last_summary}`;
+      const prefix = String(deg.last_summary || "").startsWith("API 网关") ? "" : "上次检测：";
+      textEl.textContent = `${prefix}${deg.last_summary}`;
       if (nextEl) nextEl.textContent = `对照模型：${deg.target_model || "gpt-6.3-astra"}`;
     }
   }
@@ -1590,6 +1618,7 @@
     }
 
     const deg = (state.snapshot && state.snapshot.degradation) || {};
+    const isApiMode = Boolean(state.snapshot && state.snapshot.cockpit_mode && state.snapshot.cockpit_mode.mode === "api_gateway");
     const isProbingThis = Boolean(deg.busy && deg.current_account_id === id);
     const h = acc.health || {};
     const isDegradedFresh = Boolean(h.is_degraded);
@@ -1670,7 +1699,7 @@
             class="icon-btn ${isProbingThis ? "spinning" : ""}"
             data-action="probe-account"
             data-account-id="${escapeHtml(id)}"
-            title="${isCurrent ? "无痕指纹检测当前账号是否降智（零中断）" : "在 Codex 空闲时静默切测此账号是否降智（测完自动切回原号）"}"
+            title="${isApiMode ? "API 模式下无法指定单号直测，请使用上方「网关抽检」或「API 池抽检」无干扰在线抽检" : (isCurrent ? "无痕指纹检测当前账号是否降智（零中断）" : "在 Codex 空闲时静默切测此账号是否降智（测完自动切回原号）")}"
             ${Boolean(deg.busy) ? "disabled" : ""}
           >${ICONS.radar}</button>
           <button
@@ -2316,35 +2345,51 @@
   }
 
   async function handleProbeAccount(accountId) {
+    const isApiMode = Boolean(state.snapshot && state.snapshot.cockpit_mode && state.snapshot.cockpit_mode.mode === "api_gateway");
     const res = await callApi("probe_account", accountId || null, true);
     if (res.ok) {
       const snap = extractSnapshotFromResponse(res.data);
       if (snap) applySnapshot(snap);
-      showToast(`已启动 ${accountId ? resolveAccountLabel(accountId) : "当前账号"} 本地指纹检测`, "info", 2800);
+      const msg = (!accountId && isApiMode)
+        ? "已启动 API 网关无干扰抽检（不中断正在进行的任务，测出降智自动移出池）"
+        : `已启动 ${accountId ? resolveAccountLabel(accountId) : "当前账号"} 本地指纹检测`;
+      showToast(msg, "info", 3000);
     } else {
-      showToast(res.error || "无法启动降智检测", "warning", 4200);
+      showToast(res.error || "无法启动降智检测", "warning", 4500);
     }
   }
 
   async function handleCancelDegradationScan() {
+    const isApiProbe = Boolean(
+      state.snapshot &&
+      state.snapshot.degradation &&
+      String(state.snapshot.degradation.mode || "").startsWith("api_gateway")
+    );
     const res = await callApi("cancel_degradation_scan");
     if (res.ok) {
       const snap = extractSnapshotFromResponse(res.data);
       if (snap) applySnapshot(snap);
-      showToast("正在停止测试并恢复原绑定账号…", "info", 2800);
+      showToast(isApiProbe ? "正在停止 API 网关抽检…" : "正在停止测试并恢复原绑定账号…", "info", 2800);
     } else {
       showToast(res.error || "停止测试失败", "error");
     }
   }
 
   async function handleScanUntested() {
+    const isApiMode = Boolean(state.snapshot && state.snapshot.cockpit_mode && state.snapshot.cockpit_mode.mode === "api_gateway");
     const res = await callApi("scan_untested_degradation");
     if (res.ok) {
       const snap = extractSnapshotFromResponse(res.data);
       if (snap) applySnapshot(snap);
-      showToast("已开始一键测试所有未测账号（测完自动切回原号）", "success", 3200);
+      showToast(
+        isApiMode
+          ? "已启动 API 池未测账号无干扰抽检（只读日志归因，测出降智自动移出池）"
+          : "已开始一键测试所有未测账号（测完自动切回原号）",
+        "success",
+        3400
+      );
     } else {
-      showToast(res.error || "无法启动未测账号测试", "warning", 4200);
+      showToast(res.error || "无法启动未测账号测试", "warning", 4500);
     }
   }
 
@@ -2354,13 +2399,20 @@
       await handleCancelDegradationScan();
       return;
     }
+    const isApiMode = Boolean(state.snapshot && state.snapshot.cockpit_mode && state.snapshot.cockpit_mode.mode === "api_gateway");
     const res = await callApi("scan_all_degradation");
     if (res.ok) {
       const snap = extractSnapshotFromResponse(res.data);
       if (snap) applySnapshot(snap);
-      showToast("已开始一键测试全部可用账号（测完自动切回原号）", "success", 3200);
+      showToast(
+        isApiMode
+          ? "已启动 API 号池无干扰抽检（不中断正在进行的任务，发现降智立即移出池）"
+          : "已开始一键测试全部可用账号（测完自动切回原号）",
+        "success",
+        3400
+      );
     } else {
-      showToast(res.error || "无法启动全部账号测试", "warning", 4200);
+      showToast(res.error || "无法启动全部账号测试", "warning", 4500);
     }
   }
 
@@ -2395,9 +2447,14 @@
         }).join("")}</div>`
       : `<div style="font-size:12px;color:var(--text-muted)">暂无候选排名详情</div>`;
 
+    const isApiMode = Boolean(state.snapshot && state.snapshot.cockpit_mode && state.snapshot.cockpit_mode.mode === "api_gateway");
+    const gwLine = h.via_api_gateway
+      ? `<div class="tabular" style="font-size:11.5px;color:var(--accent)">检测途径：API 网关无干扰抽检 · 只读日志归因${h.gateway_upstream_model ? ` · 上游模型 <span class="mono">${escapeHtml(h.gateway_upstream_model)}</span>` : ""}</div>`
+      : "";
+
     openModal({
       title: `指纹检测详情 · ${label}`,
-      confirmText: "立即重新检测",
+      confirmText: isApiMode ? "发起网关抽检" : "立即重新检测",
       confirmClass: "btn-primary",
       cancelText: "关闭",
       bodyHtml: `
@@ -2409,6 +2466,7 @@
           <div class="tabular" style="font-size:12px;color:var(--text-secondary)">
             目标模型：<strong class="mono">${escapeHtml(h.target_model || "gpt-6.3-astra")}</strong>${h.target_rank ? ` (排名 #${h.target_rank})` : ""} · 探针 ${h.probes_used || 0}/${h.probes_sent || 0} 轮 · 输出 ${h.output_tokens || 0} tok · ${h.elapsed_sec ?? "--"}s
           </div>
+          ${gwLine}
           ${h.margin !== null && h.margin !== undefined ? `<div class="tabular" style="font-size:11.5px;color:var(--text-muted)">Top1-Top2 分差：${escapeHtml(h.margin)}${h.supplemental_top1 ? ` · ModelTrace 辅检：${escapeHtml(h.supplemental_top1)}` : ""}</div>` : ""}
           ${h.error ? `<div style="font-size:12px;color:var(--critical)">说明：${escapeHtml(h.error)}</div>` : ""}
         </div>
@@ -2421,7 +2479,7 @@
         </div>
       `,
       onConfirm: async () => {
-        await handleProbeAccount(accountId);
+        await handleProbeAccount(isApiMode ? null : accountId);
         return true;
       }
     });

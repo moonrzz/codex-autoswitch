@@ -323,7 +323,7 @@ class AutoSwitchDaemon:
         getter = getattr(self.state, "get_degraded_account_ids", None)
         if not callable(getter):
             return set()
-        ttl_sec = max(5, int(getattr(self.config, "degradation_cache_ttl_min", 60))) * 60.0
+        ttl_sec = max(0, int(getattr(self.config, "degradation_cache_ttl_min", 0))) * 60.0
         target_model = str(getattr(self.config, "degradation_target_model", "gpt-6.3-astra") or "gpt-6.3-astra")
         try:
             return set(getter(now, ttl_sec=ttl_sec, target_model=target_model))

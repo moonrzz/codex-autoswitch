@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import tempfile
 import threading
 import time
@@ -29,11 +30,13 @@ from codex_autoswitch.config import AppConfig, save_config
 from codex_autoswitch.degradation import (
     EXTRA_V1_FILES,
     REQUIRED_MANIFEST_ASSETS,
+    CockpitAccessLogAttributor,
     CodexFingerprintProber,
     FingerprintAssetManager,
     ModelDialStatusClient,
     ProbeTurnResult,
     canonical_model_id,
+    extract_codex_exec_thread_id,
     parse_codex_exec_jsonl,
     parse_modeldial_status_payload,
     parse_probe_numbers,
@@ -389,7 +392,13 @@ class TestAdaptiveProberAndCandidateAvoidance(unittest.TestCase):
             assert chosen is not None
             self.assertEqual(chosen[0].id, "acc_healthy")
 
-            # After TTL expires, degraded marker expires and acc_degraded regains top rank
+            # Default ttl_sec=0 means permanent validity until manual re-test
+            perm_ids = st.get_degraded_account_ids(
+                t0 + 30 * 86400.0, ttl_sec=0.0, target_model="gpt-6.3-astra"
+            )
+            self.assertEqual(perm_ids, {"acc_degraded"})
+
+            # After explicit positive TTL expires, degraded marker expires
             expired_ids = st.get_degraded_account_ids(t0 + 7200.0, ttl_sec=3600.0, target_model="gpt-6.3-astra")
             self.assertEqual(expired_ids, set())
 
@@ -687,6 +696,316 @@ class TestCockpitModeDetectionAndApiPoolSync(unittest.TestCase):
                 snap = backend.get_snapshot()["data"]
                 self.assertTrue(snap["cockpit_mode"]["in_sync"])
                 self.assertEqual(snap["cockpit_mode"]["api_member_count"], 2)
+
+                # Advance clock by 30 days: with default TTL=0 (permanent), acc_2 MUST remain degraded
+                # and MUST NEVER expire or get added back into the API pool!
+                clk.advance(30 * 86400.0)
+                backend.sync_now()
+                self.assertEqual(set(cockpit.api_members), {"acc_1", "acc_3"})
+                snap_later = backend.get_snapshot()["data"]
+                acc2_row = next(a for a in snap_later["accounts"] if a["id"] == "acc_2")
+                self.assertTrue(acc2_row["health"]["is_fresh"])
+                self.assertTrue(acc2_row["health"]["is_degraded"])
+                self.assertFalse(acc2_row["in_api_pool"])
+            finally:
+                backend.shutdown()
+
+
+class TestApiGatewayNonDisruptiveProbing(unittest.TestCase):
+    @staticmethod
+    def _create_mock_access_db(db_path: Path) -> None:
+        conn = sqlite3.connect(str(db_path))
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE request_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER,
+                request_id TEXT,
+                account_id TEXT,
+                email TEXT,
+                model_id TEXT,
+                gateway_mode TEXT,
+                success INTEGER,
+                http_status INTEGER,
+                output_tokens INTEGER,
+                requested_model TEXT,
+                upstream_model TEXT
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE request_diagnostics (
+                request_id TEXT PRIMARY KEY,
+                client_session_id TEXT,
+                client_thread_id TEXT
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE request_display_summaries (
+                log_id INTEGER PRIMARY KEY,
+                request_id TEXT,
+                client_thread_id TEXT
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    @staticmethod
+    def _insert_access_log(
+        db_path: Path,
+        *,
+        ts_ms: int,
+        request_id: str,
+        account_id: str,
+        thread_id: Optional[str] = None,
+        requested_model: str = "gpt-6.3-astra",
+        upstream_model: str = "gpt-6.3-astra",
+        output_tokens: int = 260,
+        use_summary_only: bool = False,
+    ) -> None:
+        conn = sqlite3.connect(str(db_path))
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO request_logs
+                (timestamp, request_id, account_id, email, model_id, gateway_mode,
+                 success, http_status, output_tokens, requested_model, upstream_model)
+            VALUES (?, ?, ?, 'hidden@example.com', ?, 'native', 1, 200, ?, ?, ?)
+            """,
+            (ts_ms, request_id, account_id, requested_model, output_tokens, requested_model, upstream_model),
+        )
+        log_id = cur.lastrowid
+        if thread_id and not use_summary_only:
+            cur.execute(
+                "INSERT INTO request_diagnostics (request_id, client_session_id, client_thread_id) VALUES (?, ?, ?)",
+                (request_id, thread_id, thread_id),
+            )
+        if thread_id:
+            cur.execute(
+                "INSERT INTO request_display_summaries (log_id, request_id, client_thread_id) VALUES (?, ?, ?)",
+                (log_id, request_id, thread_id),
+            )
+        conn.commit()
+        conn.close()
+
+    def test_sqlite_attributor_priorities_and_ambiguity_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "codex_local_access_logs.sqlite"
+            self._create_mock_access_db(db)
+            base_ts = 1797583000.0
+            self._insert_access_log(
+                db,
+                ts_ms=int(base_ts * 1000),
+                request_id="req_1",
+                account_id="codex_aaa",
+                thread_id="019d8000-0000-7000-8000-000000000001",
+                output_tokens=261,
+            )
+            self._insert_access_log(
+                db,
+                ts_ms=int((base_ts + 2) * 1000),
+                request_id="req_2",
+                account_id="codex_bbb",
+                thread_id="019d8000-0000-7000-8000-000000000002",
+                output_tokens=262,
+                use_summary_only=True,
+            )
+            # Two different accounts with identical output_tokens -> ambiguous fallback must return None!
+            self._insert_access_log(
+                db,
+                ts_ms=int((base_ts + 4) * 1000),
+                request_id="req_3a",
+                account_id="codex_aaa",
+                thread_id=None,
+                output_tokens=299,
+            )
+            self._insert_access_log(
+                db,
+                ts_ms=int((base_ts + 5) * 1000),
+                request_id="req_3b",
+                account_id="codex_bbb",
+                thread_id=None,
+                output_tokens=299,
+            )
+
+            attributor = CockpitAccessLogAttributor(db_path=db, sleep_fn=lambda _: None)
+            a1 = attributor.attribute_turn(
+                thread_id="019d8000-0000-7000-8000-000000000001",
+                started_at=base_ts,
+                target_model="gpt-6.3-astra",
+                output_tokens=261,
+                retry_attempts=1,
+            )
+            self.assertIsNotNone(a1)
+            assert a1 is not None
+            self.assertEqual(a1["account_id"], "codex_aaa")
+            self.assertEqual(a1["matched_by"], "diagnostics_thread_id")
+
+            a2 = attributor.attribute_turn(
+                thread_id="019d8000-0000-7000-8000-000000000002",
+                started_at=base_ts + 2,
+                target_model="gpt-6.3-astra",
+                output_tokens=262,
+                retry_attempts=1,
+            )
+            self.assertIsNotNone(a2)
+            assert a2 is not None
+            self.assertEqual(a2["account_id"], "codex_bbb")
+            self.assertEqual(a2["matched_by"], "summary_thread_id")
+
+            ambig = attributor.attribute_turn(
+                thread_id=None,
+                started_at=base_ts + 3,
+                target_model="gpt-6.3-astra",
+                output_tokens=299,
+                retry_attempts=1,
+            )
+            self.assertIsNone(ambig)
+            self.assertEqual(
+                extract_codex_exec_thread_id(json.dumps({"type": "thread.started", "thread_id": "tid-xyz"})),
+                "tid-xyz",
+            )
+
+    def test_api_gateway_sweep_attributes_and_auto_evicts_degraded_without_disruption(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clk = _Clock()
+            db = Path(td) / "codex_local_access_logs.sqlite"
+            self._create_mock_access_db(db)
+
+            cfg_path = Path(td) / "config.json"
+            state_path = Path(td) / "data" / "state.json"
+            cfg = AppConfig(
+                state_path=str(state_path),
+                log_path=str(Path(td) / "data" / "autoswitch.log"),
+                pool_mode="manual",
+                allowed_account_ids=["acc_1", "acc_2"],
+                api_pool_auto_sync=True,
+                api_pool_remove_excluded=True,
+                degradation_scan_delay_sec=2.0,
+            )
+            save_config(cfg, cfg_path)
+
+            accounts = [
+                CockpitAccount(id="acc_1", email="ok@example.com", plan="plus"),
+                CockpitAccount(id="acc_2", email="deg@example.com", plan="pro"),
+            ]
+            quotas = {a.id: _quota(a.id, 90, 90) for a in accounts}
+            cockpit = _FakeCockpit(accounts, quotas, bound_id="acc_1")
+            cockpit.api_members = ["acc_1", "acc_2"]
+
+            # Simulate gateway routing: first 2 rounds hit acc_2 (degraded), next 2 hit acc_1 (healthy)
+            route_plan = ["acc_2", "acc_2", "acc_1", "acc_1"]
+            turn_idx = [0]
+            seen_use_user_cfg: list[bool] = []
+
+            def fake_turn(**kwargs: Any) -> ProbeTurnResult:
+                seen_use_user_cfg.append(bool(kwargs.get("use_user_config", False)))
+                idx = turn_idx[0]
+                turn_idx[0] += 1
+                served_aid = route_plan[idx] if idx < len(route_plan) else "acc_1"
+                tid = f"019d8000-0000-7000-8000-{idx:012d}"
+                clk.advance(1.0)
+                self._insert_access_log(
+                    db,
+                    ts_ms=int(clk() * 1000),
+                    request_id=f"req_{idx}",
+                    account_id=served_aid,
+                    thread_id=tid,
+                    requested_model="gpt-6.3-astra",
+                    upstream_model="gpt-5.6-luna" if served_aid == "acc_2" else "gpt-6.3-astra",
+                    output_tokens=260 + idx,
+                )
+                marker = "DEGRADED" if served_aid == "acc_2" else "HEALTHY"
+                return ProbeTurnResult(
+                    text=f"{marker} [1,2,3]",
+                    parsed_count=128,
+                    output_tokens=260 + idx,
+                    elapsed_sec=0.5,
+                    thread_id=tid,
+                )
+
+            def fake_score(outputs: list[dict[str, Any]], *, target_model: str) -> dict[str, Any]:
+                is_deg = any("DEGRADED" in str(o.get("text") or "") for o in outputs)
+                return {
+                    "ok": True,
+                    "verdict": "mismatch" if is_deg else "match",
+                    "target_rank": 7 if is_deg else 1,
+                    "predicted_model": "gpt-5.6-luna" if is_deg else target_model,
+                    "predicted_label": "gpt-5.6-luna" if is_deg else target_model,
+                    "top_candidates": [],
+                    "margin": 0.9,
+                    "followup_recommended": False,
+                    "used_outputs": len(outputs),
+                    "engine_mode": "node_wasm",
+                }
+
+            prober = CodexFingerprintProber(
+                codex_cli=Path(td) / "codex.exe",
+                asset_manager=FingerprintAssetManager(Path(td) / "fp"),
+                turn_runner=fake_turn,
+                scorer_fn=fake_score,
+                time_fn=clk,
+            )
+            attributor = CockpitAccessLogAttributor(db_path=db, sleep_fn=lambda _: None)
+
+            api_mode = CockpitModeStatus(
+                mode="api_gateway",
+                api_takeover_active=True,
+                api_service_enabled=True,
+                api_service_port=8989,
+                codex_auth_mode="apikey",
+            )
+            backend = AppBackend(
+                config_path=cfg_path,
+                cockpit_factory=lambda _c: cockpit,
+                # Active running thread MUST NOT block non-disruptive API gateway probing!
+                monitor_factory=lambda _c: _FakeMonitor(running=True),
+                state_factory=lambda c: StateStore(Path(c.state_path)),
+                find_codex_cli_fn=lambda _o: Path(td) / "codex.exe",
+                prober_factory=lambda _c: prober,
+                attributor_factory=lambda _c: attributor,
+                mode_detector_fn=lambda _c: api_mode,
+                time_fn=clk,
+                auto_start_sync=False,
+            )
+            try:
+                backend.sync_now()
+                # Clicking a specific account ID in API mode explains why targeted switching is disabled
+                specific = backend.probe_account("acc_2", force=True)
+                self.assertFalse(specific["ok"])
+                self.assertIn("网关抽检", specific["error"])
+
+                # Speed up inter-turn wait in unit test
+                backend._probe_stop_event.wait = lambda timeout=None: False  # type: ignore[method-assign]
+
+                # Full API pool gateway sweep runs cleanly WITH active task running & ZERO switches!
+                res = backend.scan_all_degradation()
+                self.assertTrue(res["ok"])
+                for _ in range(120):
+                    if not backend.get_snapshot()["data"]["degradation"]["busy"]:
+                        break
+                    time.sleep(0.02)
+
+                self.assertEqual(cockpit.switch_calls, [])
+                self.assertTrue(all(seen_use_user_cfg))
+                # acc_2 scored mismatch -> immediately auto-evicted from Cockpit API pool!
+                self.assertEqual(cockpit.api_members, ["acc_1"])
+                self.assertEqual(cockpit.api_remove_calls, [["acc_2"]])
+
+                snap = backend.get_snapshot()["data"]
+                acc1_row = next(a for a in snap["accounts"] if a["id"] == "acc_1")
+                acc2_row = next(a for a in snap["accounts"] if a["id"] == "acc_2")
+                self.assertEqual(acc1_row["health"]["verdict"], "match")
+                self.assertTrue(acc1_row["health"]["via_api_gateway"])
+                self.assertEqual(acc2_row["health"]["verdict"], "mismatch")
+                self.assertTrue(acc2_row["health"]["is_degraded"])
+                self.assertEqual(acc2_row["health"]["gateway_upstream_model"], "gpt-5.6-luna")
+                self.assertIn("已自动移出 API 池 1 个", snap["degradation"]["last_summary"])
             finally:
                 backend.shutdown()
 

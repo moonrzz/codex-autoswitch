@@ -280,14 +280,19 @@ class StateStore:
         self,
         now: float,
         *,
-        ttl_sec: float,
+        ttl_sec: float = 0.0,
         target_model: str = "gpt-6.3-astra",
     ) -> set[str]:
-        """Return account IDs with a fresh suspected-degradation (`mismatch`) verdict."""
+        """Return account IDs with an active suspected-degradation (`mismatch`) verdict.
+
+        When `ttl_sec <= 0` (the default), results remain valid indefinitely until
+        the user manually re-tests the account or clears the health cache.
+        """
         from .degradation import canonical_model_id
 
         want_canon = canonical_model_id(target_model)
-        max_age = max(60.0, float(ttl_sec))
+        no_expiry = float(ttl_sec) <= 0.0
+        max_age = max(60.0, float(ttl_sec)) if not no_expiry else 0.0
         degraded: set[str] = set()
         health_map = self._data.get("account_health")
         if not isinstance(health_map, dict):
@@ -300,12 +305,13 @@ class StateStore:
             checked_at = rec.get("checked_at")
             if checked_at is None:
                 continue
-            try:
-                age = float(now) - float(checked_at)
-            except (TypeError, ValueError):
-                continue
-            if age < -300.0 or age > max_age:
-                continue
+            if not no_expiry:
+                try:
+                    age = float(now) - float(checked_at)
+                except (TypeError, ValueError):
+                    continue
+                if age < -300.0 or age > max_age:
+                    continue
             rec_model = canonical_model_id(str(rec.get("target_model") or ""))
             if want_canon and rec_model and rec_model != want_canon:
                 continue

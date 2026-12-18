@@ -8,7 +8,7 @@
 
 - **单账号直连模式**：零本地代理、零流量劫持。当当前账号 5 小时额度耗尽时，按风控节奏冷却、避开疑似降智账号并优先选用带重置额的高余量候选号，通过 Codex 原生队列与深链自动续跑所有被中断对话。
 - **本地离线降智指纹检测**：顶部集成只读 [ModelDial Live Status](https://modeldial.com/status) 全网 Codex 满血率曲线图（支持 24 小时 / 30 天切换与基线对比，零额度），支持通过官方 `codex.exe --ephemeral` 无痕数字探针 + 本机离线 MIT 指纹核（默认对照 `gpt-6.3-astra`，内置 83 个参考模型）一键检测单号、未测账号或全池账号是否降智。
-- **Cockpit 本地 API 网关模式自动联动**：自动识别 Cockpit Tools 当前是「单账号切换模式」还是「本地 API 网关代理模式」；一旦处于 API 网关模式，自动将所有 **已勾选且不降智** 的账号同步至 Cockpit API 号池，并自动移出取消勾选或新测出疑似降智的成员。
+- **Cockpit 本地 API 网关模式自动联动 & 无干扰在线抽检**：自动识别 Cockpit Tools 当前是「单账号切换模式」还是「本地 API 网关代理模式」；处于 API 网关模式时，自动将所有 **已勾选且不降智** 的账号同步至 Cockpit API 号池；支持在 API 任务运行时通过本地网关发起 **零中断在线抽检**，只读解析 Cockpit 请求日志精准归因到实际响应账号，一旦测出疑似降智**立即自动移出 API 号池**。
 
 ### 界面预览
 
@@ -57,7 +57,7 @@ pip install -r requirements.txt pyinstaller
 4. **MSIX 自动升级热恢复**：即使 Windows Store 在后台静默升级了 Codex Desktop 并清理了旧版本目录，切号续跑时也会自动重新发现新版 `codex.exe`，不会中断续聊。
 5. **运行日志与可视化风控设置**：内置脱敏实时日志终端、切号历史记录表，以及冷却时间、随机抖动、每小时切号上限、最低额度阈值、指纹检测与 API 号池策略等热更新配置。
 6. **本地离线降智指纹检测与全网实况**：集成只读 [ModelDial Live Status](https://modeldial.com/status) 全网 Codex 实况条（零额度消耗），通过官方 `codex.exe exec --ephemeral --ignore-user-config` 发送无痕数字探针并在本机离线运行 MIT 开源指纹核（`Ikaleio/lm-detector` + `xqy2006/ModelTrace`，默认对照 `gpt-6.3-astra`）。账号卡片直观标注 `满血` / `相近` / `疑似降智`（点击可查看 Top-3 分数与概率），提供 **「测当前号」**、**「一键测未测」**、**「一键测全部」** 与切号后自动首检（多号测试仅在任务空闲时静默执行，测完或停止后自动恢复原账号）。
-7. **Cockpit 运行模式自动识别 & 本地 API 号池联动**：自动只读判断当前处于「单账号切换模式」还是「本地 API 网关代理模式」（绝不读取明文密钥）。处于 API 网关模式时，通过官方 `cockpit-cli-bundled.exe api-service` 自动将所有 **已勾选且未判定降智** 的账号加入 API 号池，并自动移出取消勾选或新测出疑似降智的成员；账号卡片同步显示 `API 池` 徽章，支持随时手动「同步 API 池」。
+7. **Cockpit 运行模式自动识别、API 号池联动与无干扰在线抽检**：自动只读判断当前处于「单账号切换模式」还是「本地 API 网关代理模式」（绝不读取明文密钥）。处于 API 网关模式时，通过官方 `cockpit-cli-bundled.exe api-service` 自动将所有 **已勾选且未判定降智** 的账号加入 API 号池；界面测试按钮自动切换为 **「网关抽检」 / 「抽检未测池号」 / 「API 池抽检」**，在不切号、不中断正在进行的 API 任务的前提下发探针走本地网关，通过只读 SQLite (`codex_local_access_logs.sqlite`) 精确归因到实际响应的 `account_id`，一旦发现疑似降智**立即自动移出 API 池**。
 
 ---
 
@@ -65,12 +65,12 @@ pip install -r requirements.txt pyinstaller
 
 ### 1. 离线降智指纹检测（适配每天手动体检）
 - **原理**：利用 LLM 在禁止使用代码/工具时凭直觉生成 1–355 随机整数序列的稳定统计偏置（边际频数 Hellinger 特征、分段顺序漂移、位置核、多滞后自相关及 WASM 跨回答精排），在本地离线与 83 个参考模型比对，判断后端是否疑似被静默路由至低档模型。
-- **零污染与防风控**：每次探测使用官方 `codex.exe exec --ephemeral --ignore-user-config --ignore-rules -s read-only -c model_reasoning_effort="low"`，不写会话记录、不污染桌面端对话列表；默认结果缓存 **24 小时**（`1440` 分钟），批量测试多号时号间自动叠加随机间隔（默认 `8~13s`）。
+- **零污染、永久生效与防风控**：单账号模式下每次探测使用官方 `codex.exe exec --ephemeral --ignore-user-config --ignore-rules -s read-only -c model_reasoning_effort="low"`，不写会话记录、不污染桌面端对话列表；默认结果 **永久生效**（`degradation_cache_ttl_min = 0`），只要你不手动重新检测或清空缓存，检测结果一直生效，绝不会因 1 小时过期而把曾降智账号重新放回 API 池。批量测试多号时号间自动叠加随机间隔（默认 `8~13s`）。
 - **前置要求**：首次检测会自动下载并 SHA-256 校验 MIT 开源指纹参考库（约 13 MB）到 `data/fingerprint/`，本机需有 Node.js（或 Codex 自带 Node 运行时）运行离线打分脚本。
 
 ### 2. Cockpit 运行模式判定与 API 号池自动同步
 - **单账号切换模式**：`~/.codex/config.toml` 为 `model_provider = "openai"` 且 `auth.json` 为 `chatgpt` OAuth 模式（即使 Cockpit 后台开启了本地 API 监听也不会误判）。此时由守护器按限额自动切号并避开疑似降智账号。
-- **本地 API 网关代理模式**：检测到 `~/.codex/config.toml` 指向 Cockpit 本地网关（如 `localhost:8989/v1`）或 `auth.json` 切换为 `apikey` 且 Cockpit 本地网关启用。此时在同步、勾选号池或完成降智测试后，自动把 **已勾选且不降智** 的账号维护到 Cockpit API 服务号池中。
+- **本地 API 网关代理模式**：检测到 `~/.codex/config.toml` 指向 Cockpit 本地网关（如 `localhost:8989/v1`）或 `auth.json` 切换为 `apikey` 且 Cockpit 本地网关启用。此时在同步、勾选号池或完成降智测试后，自动把 **已勾选且不降智** 的账号维护到 Cockpit API 服务号池中；并可在任务运行期间直接点击 **「网关抽检」 / 「API 池抽检」** 无干扰在线探测池内账号，利用只读 SQLite 日志（`request_diagnostics.client_thread_id`）精准归因到实际响应账号，测出疑似降智立刻移出 API 池。
 
 ---
 
@@ -168,7 +168,7 @@ pip install -r requirements.txt pyinstaller
 | `python -m codex_autoswitch watch [--dry-run] [--once]` | 启动被动监听守护器（`--once` 仅扫描一轮） | 仅在触发切号时 |
 | `python -m codex_autoswitch switch [--thread <UUID>] [--to <account_id>] [--dry-run] [--no-continue]` | 手动单次切号并（可选）原生续聊 | 是（`--dry-run` 除外） |
 | `python -m codex_autoswitch wake --thread <UUID> [--message "继续"] [--focus] [--dry-run]` | 单独测试原生 `codex queue` + `codex://threads/wake/<UUID>`（不切号） | 仅写入队列（`--dry-run` 除外） |
-| `python -m codex_autoswitch probe [--model gpt-6.3-astra] [--effort low] [--json]` | 对当前绑定账号运行无痕数字探针并在本机离线进行降智指纹打分 | 仅更新 `state.json` 健康记录（`--no-save` 除外） |
+| `python -m codex_autoswitch probe [--model gpt-6.3-astra] [--via-gateway] [--sweep] [--json]` | 本地离线降智指纹检测（自动兼容单账号直连模式与 API 网关只读日志归因模式） | 仅更新 `state.json` 健康记录，API 模式下发现降智自动移出池（`--no-save` 除外） |
 
 > 任意子命令均支持 `--config <路径>` 指定自定义配置文件。
 
@@ -206,7 +206,7 @@ pip install -r requirements.txt pyinstaller
 | `state_path` | `"data/state.json"` | 守护状态与切号历史持久化路径 |
 | `log_path` | `"data/autoswitch.log"` | 轮转日志路径（永不记录明文 token 或完整邮箱） |
 | `degradation_target_model` | `"gpt-6.3-astra"` | 降智指纹检测的对照目标模型 slug |
-| `degradation_cache_ttl_min` | `1440` | 单账号指纹检测结果缓存有效期（分钟，默认 24 小时，适配每天手动测试） |
+| `degradation_cache_ttl_min` | `0` | 指纹检测结果有效期（分钟，默认 `0` 表示永久有效直至手动重测，不会自动过期回流 API 池） |
 | `degradation_avoid_degraded` | `true` | 自动选号时自动降权/避开有效期内判定为疑似降智的账号 |
 | `degradation_check_after_switch` | `true` | 切号完成后若新账号无有效指纹缓存，自动无痕首检一次 |
 | `degradation_scan_delay_sec` | `8.0` | 一键批量测试多号时的号间基础间隔（秒，自动叠加 0~5s 随机抖动防风控） |
@@ -242,8 +242,8 @@ pip install -r requirements.txt pyinstaller
      python -m codex_autoswitch wake --thread <UUID> --dry-run
      ```
    - 确认无误后再去掉 `--dry-run` 执行一次真实唤醒。
-5. **在 Cockpit 本地 API 网关接管模式下点击「测降智」提示需切回单账号模式？**
-   - 本地 API 网关接管模式下 `~/.codex/auth.json` 为本地代理 `apikey` 鉴权，直接运行无痕 `codex exec` 无法区分直连单账号。建议先在 Cockpit 切回单账号模式执行 **「一键测未测 / 一键测全部」**，切回 API 网关模式后助手会自动把勾选且不降智的账号同步进 API 号池。
+5. **在 Cockpit 本地 API 网关模式下如何测账号是否降智？**
+   - 直接点击号池右上角 **「网关抽检」** 或 **「API 池抽检」** 即可：探针会通过正在运行的本地 API 网关无痕发出（**零切号、不中断正在进行的 API 任务**），助手以只读模式查询 `~/.antigravity_cockpit/codex_local_access_logs.sqlite` 精准归因出实际响应账号并离线打分，测出疑似降智后立即自动移出 API 池。若想点名测试池外或之前被踢出的特定账号，等任务空闲时切回单账号模式测完再切回 API 模式即可。
 
 ---
 

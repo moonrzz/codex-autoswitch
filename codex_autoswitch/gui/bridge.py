@@ -40,6 +40,7 @@ from ..config import AppConfig, load_config, save_config
 from ..daemon import AutoSwitchDaemon, run_doctor
 from ..degradation import (
     MODELDIAL_STATUS_PAGE_URL,
+    CockpitAccessLogAttributor,
     CodexFingerprintProber,
     FingerprintAssetManager,
     ModelDialStatusClient,
@@ -127,6 +128,10 @@ def _dedupe_ids(values: Any) -> list[str]:
     return out
 
 
+def _degradation_ttl_sec(cfg: AppConfig) -> float:
+    return max(0, int(getattr(cfg, "degradation_cache_ttl_min", 0))) * 60.0
+
+
 def _format_account_health(
     raw: Optional[dict[str, Any]],
     *,
@@ -153,6 +158,9 @@ def _format_account_health(
             "elapsed_sec": None,
             "checked_at": None,
             "source": None,
+            "via_api_gateway": False,
+            "gateway_upstream_model": None,
+            "attributed_by": None,
             "error": None,
         }
     verdict = str(raw.get("verdict") or "unchecked")
@@ -165,10 +173,12 @@ def _format_account_health(
             age = None
     rec_model = str(raw.get("target_model") or target_model)
     same_model = not want_canon or canonical_model_id(rec_model) == want_canon
+    no_expiry = float(ttl_sec) <= 0.0
+    within_ttl = True if no_expiry else (age is not None and -300.0 <= age <= max(60.0, float(ttl_sec)))
     is_fresh = bool(
         same_model
-        and age is not None
-        and -300.0 <= age <= max(60.0, float(ttl_sec))
+        and checked_at is not None
+        and within_ttl
         and verdict not in ("unchecked", "error")
     )
     is_degraded = bool(is_fresh and verdict == "mismatch")
@@ -189,6 +199,9 @@ def _format_account_health(
         "elapsed_sec": raw.get("elapsed_sec"),
         "checked_at": float(checked_at) if checked_at is not None else None,
         "source": raw.get("source"),
+        "via_api_gateway": bool(raw.get("via_api_gateway", False)),
+        "gateway_upstream_model": raw.get("gateway_upstream_model"),
+        "attributed_by": raw.get("attributed_by"),
         "error": _sanitize_text(str(raw["error"])) if raw.get("error") else None,
     }
 
@@ -218,6 +231,7 @@ class AppBackend:
         open_folder_fn: Optional[Callable[[str], None]] = None,
         status_client_factory: Optional[Callable[[AppConfig], ModelDialStatusClient]] = None,
         prober_factory: Optional[Callable[[AppConfig], Optional[CodexFingerprintProber]]] = None,
+        attributor_factory: Optional[Callable[[AppConfig], CockpitAccessLogAttributor]] = None,
         mode_detector_fn: Optional[Callable[[AppConfig], CockpitModeStatus]] = None,
         random_fn: Optional[Callable[[float, float], float]] = None,
         account_refresh_cooldown_sec: float = 15.0,
@@ -235,6 +249,7 @@ class AppBackend:
         self._open_folder_fn = open_folder_fn or self._default_open_folder
         self._status_client_factory = status_client_factory
         self._prober_factory = prober_factory
+        self._attributor_factory = attributor_factory
         self._mode_detector_fn = mode_detector_fn
         self._account_refresh_cooldown_sec = max(0.0, float(account_refresh_cooldown_sec))
         self._pool_refresh_cooldown_sec = max(0.0, float(pool_refresh_cooldown_sec))
@@ -458,6 +473,11 @@ class AppBackend:
             time_fn=self._time_fn,
         )
 
+    def _make_attributor(self, config: AppConfig) -> CockpitAccessLogAttributor:
+        if self._attributor_factory is not None:
+            return self._attributor_factory(config)
+        return CockpitAccessLogAttributor(logger=self._logger)
+
     def _detect_cockpit_mode(self, config: AppConfig) -> CockpitModeStatus:
         if self._mode_detector_fn is not None:
             return self._mode_detector_fn(config)
@@ -572,7 +592,7 @@ class AppBackend:
             raw_state = {}
             health_map = {}
 
-        ttl_sec = max(5, int(cfg.degradation_cache_ttl_min)) * 60.0
+        ttl_sec = _degradation_ttl_sec(cfg)
         target_model = str(cfg.degradation_target_model or "gpt-6.3-astra")
         health_counts = {"healthy": 0, "near": 0, "degraded": 0, "unchecked": 0}
         degraded_ids: set[str] = set()
@@ -1531,7 +1551,7 @@ class AppBackend:
             cfg = AppConfig.from_dict(self._config.to_dict())
             if not cfg.degradation_enabled or not cfg.degradation_check_after_switch:
                 return
-            if self._probe_busy:
+            if self._probe_busy or self._cockpit_mode_status.mode == "api_gateway":
                 return
         # Skip if already fresh within TTL
         try:
@@ -1540,7 +1560,7 @@ class AppBackend:
             formatted = _format_account_health(
                 rec,
                 now=now,
-                ttl_sec=max(5, int(cfg.degradation_cache_ttl_min)) * 60.0,
+                ttl_sec=_degradation_ttl_sec(cfg),
                 target_model=cfg.degradation_target_model,
             )
             if formatted["is_fresh"]:
@@ -1566,7 +1586,7 @@ class AppBackend:
         only_untested: bool,
     ) -> list[str]:
         now = float(self._time_fn())
-        ttl_sec = max(5, int(cfg.degradation_cache_ttl_min)) * 60.0
+        ttl_sec = _degradation_ttl_sec(cfg)
         target_model = str(cfg.degradation_target_model or "gpt-6.3-astra")
         try:
             health_map = self._make_state_store(cfg).get_all_account_health()
@@ -1821,19 +1841,238 @@ class AppBackend:
         thread.start()
         return True, "started"
 
-    def _check_probe_mode_guard(self, cfg: AppConfig) -> Optional[str]:
+    def _is_api_gateway_mode(self, cfg: AppConfig) -> bool:
         try:
             mode_st = self._detect_cockpit_mode(cfg)
             with self._lock:
                 self._cockpit_mode_status = mode_st
-            if mode_st.mode == "api_gateway" and mode_st.codex_auth_mode in ("apikey", "api_key"):
-                return (
-                    "当前 Codex 处于 Cockpit 本地 API 网关接管模式（apikey 鉴权），无法直接逐号无痕探测 OpenAI；"
-                    "请先在 Cockpit 切回单账号模式测完降智，切回 API 模式后助手会自动把勾选且不降智的账号同步进 API 号池。"
-                )
+            return mode_st.mode == "api_gateway"
         except Exception:
-            pass
-        return None
+            with self._lock:
+                return self._cockpit_mode_status.mode == "api_gateway"
+
+    def _start_api_gateway_probe_worker(
+        self,
+        *,
+        mode: str,
+        only_untested: bool = False,
+        target_accounts_goal: Optional[int] = None,
+    ) -> tuple[bool, str]:
+        """Run non-disruptive probes through Cockpit's active local API gateway.
+
+        Does not switch accounts, does not interrupt running API tasks, attributes each
+        probe turn via read-only `codex_local_access_logs.sqlite`, and automatically
+        evicts any newly detected degraded (`mismatch`) account from Cockpit's API pool.
+        """
+        with self._lock:
+            if self._probe_busy:
+                return False, "当前已有降智检测正在进行，请等待完成或先停止测试"
+            cfg = AppConfig.from_dict(self._config.to_dict())
+            api_members = list(self._api_service_members)
+
+        cockpit = self._make_cockpit(cfg)
+        if cockpit is not None:
+            list_fn = getattr(cockpit, "list_api_service_members", None)
+            if callable(list_fn):
+                try:
+                    api_members = list(list_fn())
+                    with self._lock:
+                        self._api_service_members = list(api_members)
+                except Exception:
+                    pass
+
+        if not api_members:
+            return False, "当前 Cockpit API 号池为空，请先同步至少 1 个账号进 API 号池再执行网关抽检"
+
+        attributor = self._make_attributor(cfg)
+        if not attributor.is_available():
+            return (
+                False,
+                "未找到 Cockpit 本地 API 网关日志数据库（codex_local_access_logs.sqlite），请确认 Cockpit 本地 API 网关已启用",
+            )
+
+        skip_ids: set[str] = set()
+        if only_untested:
+            now = float(self._time_fn())
+            ttl_sec = _degradation_ttl_sec(cfg)
+            target_model = str(cfg.degradation_target_model or "gpt-6.3-astra")
+            try:
+                health_map = self._make_state_store(cfg).get_all_account_health()
+            except Exception:
+                health_map = {}
+            for aid in api_members:
+                h_obj = _format_account_health(
+                    health_map.get(aid),
+                    now=now,
+                    ttl_sec=ttl_sec,
+                    target_model=target_model,
+                )
+                if h_obj["is_fresh"]:
+                    skip_ids.add(aid)
+            if set(api_members).issubset(skip_ids):
+                return (
+                    False,
+                    "当前 API 号池内所有账号均已有有效检测结果，暂无未测账号（可点「API 池全量抽检」重新抽检）",
+                )
+
+        if target_accounts_goal == 1:
+            max_rounds = 6
+        else:
+            remaining_target_count = max(1, len(api_members) - len(skip_ids))
+            max_rounds = min(24, max(6, remaining_target_count * 3))
+
+        with self._lock:
+            if self._probe_busy:
+                return False, "当前已有降智检测正在进行，请等待完成或先停止测试"
+            self._probe_stop_event.clear()
+            self._probe_busy = True
+            self._probe_mode = mode
+            self._probe_current_account_id = None
+            self._probe_progress_done = 0
+            self._probe_progress_total = max_rounds
+            self._probe_round_done = 0
+            self._probe_round_total = max_rounds
+            self._probe_message = f"准备通过本地 API 网关无干扰抽检（最多 {max_rounds} 轮，不影响正在进行的任务）…"
+            snap = self._build_snapshot_locked()
+        self._notify_ui(snap)
+
+        def _worker() -> None:
+            scored_count = 0
+            match_count = 0
+            degraded_count = 0
+            err_count = 0
+            evicted_count = 0
+            rounds_sent = 0
+            stop_note: Optional[str] = None
+
+            try:
+                prober = self._make_prober(cfg)
+                if prober is None:
+                    raise RuntimeError("未找到 codex.exe，无法运行 API 网关无干扰抽检")
+                state_store = self._make_state_store(cfg)
+
+                def _on_turn(ev: dict[str, Any]) -> None:
+                    phase = str(ev.get("phase") or "")
+                    rnd = int(ev.get("round") or 0)
+                    cap = int(ev.get("max_rounds") or max_rounds)
+                    aid = ev.get("account_id")
+                    with self._lock:
+                        self._probe_current_account_id = str(aid) if aid else None
+                        self._probe_progress_done = max(0, rnd - (1 if phase == "probing" else 0))
+                        self._probe_progress_total = cap
+                        self._probe_round_done = rnd
+                        self._probe_round_total = cap
+                        lbl = self._account_label_locked(str(aid)) if aid else ""
+                        if phase == "probing":
+                            self._probe_message = f"API 网关无干扰抽检 · 发送第 {rnd}/{cap} 轮探针…"
+                        elif phase == "attributed":
+                            bc = int(ev.get("bucket_count") or 1)
+                            self._probe_message = f"API 网关抽检 ({rnd}/{cap}) · 日志归因至 {lbl}（样本 {bc}/2）"
+                        elif phase == "redundant":
+                            self._probe_message = f"API 网关抽检 ({rnd}/{cap}) · 路由至已测账号 {lbl}"
+                        elif phase == "unattributed":
+                            self._probe_message = f"API 网关抽检 ({rnd}/{cap}) · 等待本地日志归因…"
+                        elif phase == "scored":
+                            v = str(ev.get("verdict") or "")
+                            v_txt = "疑似降智" if v == "mismatch" else ("满血/相近" if v in ("match", "near") else "异常")
+                            self._probe_message = f"API 网关抽检 ({rnd}/{cap}) · {lbl} 结论：{v_txt}"
+                        s_t = self._build_snapshot_locked()
+                    self._notify_ui(s_t)
+
+                def _on_account_scored(aid: str, rec: dict[str, Any]) -> None:
+                    nonlocal scored_count, match_count, degraded_count, err_count, evicted_count
+                    state_store.record_account_health(aid, rec)
+                    scored_count += 1
+                    verdict = str(rec.get("verdict") or "")
+                    if verdict in ("match", "near"):
+                        match_count += 1
+                    elif verdict == "mismatch":
+                        degraded_count += 1
+                    else:
+                        err_count += 1
+
+                    with self._lock:
+                        label = self._account_label_locked(aid)
+                        was_in_api = aid in set(self._api_service_members)
+                    self._logger.info(
+                        "API gateway probe attributed & scored %s (%s): target=%s verdict=%s top1=%s upstream=%s probes=%s/%s (%.1fs)",
+                        aid,
+                        label,
+                        cfg.degradation_target_model,
+                        verdict,
+                        rec.get("predicted_label") or "-",
+                        rec.get("gateway_upstream_model") or "-",
+                        rec.get("probes_used"),
+                        rec.get("probes_sent"),
+                        float(rec.get("elapsed_sec") or 0.0),
+                    )
+                    # Immediately reconcile API pool so newly detected degraded accounts are evicted right away!
+                    synced_now = self._reconcile_api_service_pool(cfg, force=False, reason="api_gateway_probe")
+                    with self._lock:
+                        still_in_api = aid in set(self._api_service_members)
+                        if verdict == "mismatch" and was_in_api and not still_in_api:
+                            evicted_count += 1
+                            self._logger.warning(
+                                "Auto-evicted suspected degraded account %s (%s) from live Cockpit API pool",
+                                aid,
+                                label,
+                            )
+                        snap_now = synced_now if synced_now is not None else self._build_snapshot_locked()
+                    self._notify_ui(snap_now)
+
+                sweep = prober.probe_via_api_gateway(
+                    attributor,
+                    target_model=cfg.degradation_target_model,
+                    reasoning_effort=cfg.degradation_reasoning_effort,
+                    source=mode,
+                    max_rounds=max_rounds,
+                    target_accounts_goal=target_accounts_goal,
+                    known_pool_ids=api_members,
+                    skip_already_tested_ids=skip_ids,
+                    inter_turn_delay_sec=min(4.0, max(1.0, float(cfg.degradation_scan_delay_sec) * 0.25)),
+                    stop_event=self._probe_stop_event,
+                    on_turn=_on_turn,
+                    on_account_scored=_on_account_scored,
+                )
+                rounds_sent = int(sweep.get("rounds_sent") or 0)
+                stop_note = sweep.get("error") or sweep.get("stop_reason")
+            except Exception as exc:
+                safe_err = _sanitize_text(str(exc))
+                stop_note = f"抽检失败：{safe_err}"
+                self._logger.error("API gateway probe worker error: %s", safe_err)
+            finally:
+                parts = [f"API 网关抽检：已测 {scored_count} 个（共 {rounds_sent} 轮）"]
+                if match_count:
+                    parts.append(f"满血/相近 {match_count}")
+                if degraded_count:
+                    evict_txt = f"（已自动移出 API 池 {evicted_count} 个）" if evicted_count else ""
+                    parts.append(f"疑似降智 {degraded_count}{evict_txt}")
+                if err_count:
+                    parts.append(f"异常 {err_count}")
+                if stop_note:
+                    parts.append(str(stop_note))
+                summary_text = " · ".join(parts)
+
+                with self._lock:
+                    self._probe_busy = False
+                    self._probe_mode = "idle"
+                    self._probe_current_account_id = None
+                    self._probe_progress_done = rounds_sent
+                    self._probe_round_done = 0
+                    self._probe_round_total = 0
+                    self._probe_message = ""
+                    self._probe_last_summary = summary_text
+                    final_snap = self._build_snapshot_locked()
+                synced = self._reconcile_api_service_pool(cfg, force=False, reason="api_gateway_probe_complete")
+                if synced is not None:
+                    final_snap = synced
+                self._notify_ui(final_snap)
+
+        thread = threading.Thread(target=_worker, name=f"codex-degradation-{mode}", daemon=True)
+        with self._lock:
+            self._probe_thread = thread
+        thread.start()
+        return True, "started"
 
     def _start_pool_scan_internal(
         self,
@@ -1844,9 +2083,12 @@ class AppBackend:
         with self._lock:
             cfg = AppConfig.from_dict(self._config.to_dict())
             current_id = self._current_account_id
-        mode_err = self._check_probe_mode_guard(cfg)
-        if mode_err:
-            return False, mode_err
+        if self._is_api_gateway_mode(cfg):
+            return self._start_api_gateway_probe_worker(
+                mode="api_gateway_untested" if only_untested else "api_gateway_sweep",
+                only_untested=only_untested,
+                target_accounts_goal=None,
+            )
         targets = self._build_scan_targets(
             cfg,
             only_untested=only_untested,
@@ -1893,25 +2135,47 @@ class AppBackend:
             return _err(exc)
 
     def probe_account(self, account_id: Optional[str] = None, force: bool = True) -> dict[str, Any]:
-        """Trigger a local offline degradation fingerprint probe for one account (async)."""
+        """Trigger a local offline degradation fingerprint probe for one account (async).
+
+        In Cockpit API gateway mode:
+        - When `account_id` is omitted/None, runs a non-disruptive single-account
+          gateway probe with read-only SQLite attribution & auto-eviction.
+        - When a specific `account_id` is passed, explains cleanly why per-account
+          targeted switching is disabled during API mode and points to gateway probing.
+        """
         try:
             with self._lock:
                 cfg = AppConfig.from_dict(self._config.to_dict())
                 current_id = self._current_account_id
-                aid = str(account_id or "").strip() or (current_id or "")
+                explicit_id = str(account_id or "").strip()
+
+            if self._is_api_gateway_mode(cfg):
+                if explicit_id:
+                    return _err(
+                        "当前处于 Cockpit API 网关模式，无法点名切测单个指定账号（以免打断正在运行的 API 任务）；"
+                        "请点击上方「网关抽检」或「API 池抽检」无干扰在线抽检，发现降智将自动移出 API 池。"
+                    )
+                ok, msg = self._start_api_gateway_probe_worker(
+                    mode="api_gateway_single",
+                    only_untested=False,
+                    target_accounts_goal=1,
+                )
+                if not ok:
+                    return _err(msg)
+                with self._lock:
+                    snapshot = self._build_snapshot_locked()
+                return _ok(snapshot)
+
+            aid = explicit_id or (current_id or "")
             if not aid:
                 return _err("未指定账号且当前未检测到绑定账号")
-
-            mode_err = self._check_probe_mode_guard(cfg)
-            if mode_err:
-                return _err(mode_err)
 
             if not force:
                 rec = self._make_state_store(cfg).get_account_health(aid)
                 h = _format_account_health(
                     rec,
                     now=float(self._time_fn()),
-                    ttl_sec=max(5, int(cfg.degradation_cache_ttl_min)) * 60.0,
+                    ttl_sec=_degradation_ttl_sec(cfg),
                     target_model=cfg.degradation_target_model,
                 )
                 if h["is_fresh"]:
@@ -1973,7 +2237,10 @@ class AppBackend:
             self._probe_stop_event.set()
             with self._lock:
                 if self._probe_busy:
-                    self._probe_message = "正在停止检测并恢复原绑定账号…"
+                    if str(self._probe_mode or "").startswith("api_gateway"):
+                        self._probe_message = "正在停止 API 网关抽检…"
+                    else:
+                        self._probe_message = "正在停止检测并恢复原绑定账号…"
                 snapshot = self._build_snapshot_locked()
             self._notify_ui(snapshot)
             return _ok(snapshot)
@@ -2032,7 +2299,7 @@ class AppBackend:
                 return None
 
             now = float(self._time_fn())
-            ttl_sec = max(5, int(cfg.degradation_cache_ttl_min)) * 60.0
+            ttl_sec = _degradation_ttl_sec(cfg)
             target_model = str(cfg.degradation_target_model or "gpt-6.3-astra")
             try:
                 health_map = self._make_state_store(cfg).get_all_account_health()
