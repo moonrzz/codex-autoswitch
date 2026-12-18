@@ -457,6 +457,7 @@ class TestBridgeDegradationWorkflow(unittest.TestCase):
             state_factory=lambda c: StateStore(Path(c.state_path)),
             find_codex_cli_fn=lambda _o: Path(td) / "codex.exe",
             prober_factory=lambda _c: _FakeProber(),
+            mode_detector_fn=lambda _c: CockpitModeStatus(mode="single_account"),
             time_fn=clk,
             random_fn=lambda a, b: 0.0,
             auto_start_sync=False,
