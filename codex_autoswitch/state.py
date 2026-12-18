@@ -42,6 +42,7 @@ class StateStore:
             "last_switch_at": None,
             "consecutive_failures": 0,
             "circuit_open_until": None,
+            "account_health": {},
         }
 
     def _load(self) -> None:
@@ -57,10 +58,16 @@ class StateStore:
                     merged["processed_turns"] = {}
                 if not isinstance(merged.get("switch_history"), list):
                     merged["switch_history"] = []
+                if not isinstance(merged.get("account_health"), dict):
+                    merged["account_health"] = {}
                 self._data = merged
         except Exception:
             # Corrupted state file should not crash the daemon permanently; start fresh safely.
             self._data = self._default_state()
+
+    def reload(self) -> None:
+        """Reload state from disk (useful when GUI/daemon share the same state.json)."""
+        self._load()
 
     def _save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -229,6 +236,94 @@ class StateStore:
 
         self._save()
         return record
+
+    def record_account_health(
+        self,
+        account_id: str,
+        health_record: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Persist the latest degradation fingerprint check result for an account."""
+        aid = str(account_id or "").strip()
+        if not aid:
+            raise ValueError("account_id must be non-empty")
+        # Reload latest disk state before writing so concurrent switch history is preserved.
+        if self.state_path.is_file():
+            self._load()
+        health_map = self._data.setdefault("account_health", {})
+        if not isinstance(health_map, dict):
+            health_map = {}
+            self._data["account_health"] = health_map
+        entry = dict(health_record)
+        entry.setdefault("checked_at", float(time.time()))
+        health_map[aid] = entry
+        self._save()
+        return dict(entry)
+
+    def get_account_health(self, account_id: str) -> Optional[dict[str, Any]]:
+        health_map = self._data.get("account_health")
+        if not isinstance(health_map, dict):
+            return None
+        rec = health_map.get(str(account_id or "").strip())
+        return dict(rec) if isinstance(rec, dict) else None
+
+    def get_all_account_health(self) -> dict[str, dict[str, Any]]:
+        health_map = self._data.get("account_health")
+        if not isinstance(health_map, dict):
+            return {}
+        return {
+            str(k): dict(v)
+            for k, v in health_map.items()
+            if isinstance(k, str) and isinstance(v, dict)
+        }
+
+    def get_degraded_account_ids(
+        self,
+        now: float,
+        *,
+        ttl_sec: float,
+        target_model: str = "gpt-6.3-astra",
+    ) -> set[str]:
+        """Return account IDs with a fresh suspected-degradation (`mismatch`) verdict."""
+        from .degradation import canonical_model_id
+
+        want_canon = canonical_model_id(target_model)
+        max_age = max(60.0, float(ttl_sec))
+        degraded: set[str] = set()
+        health_map = self._data.get("account_health")
+        if not isinstance(health_map, dict):
+            return degraded
+        for aid, rec in health_map.items():
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("verdict") or "") != "mismatch":
+                continue
+            checked_at = rec.get("checked_at")
+            if checked_at is None:
+                continue
+            try:
+                age = float(now) - float(checked_at)
+            except (TypeError, ValueError):
+                continue
+            if age < -300.0 or age > max_age:
+                continue
+            rec_model = canonical_model_id(str(rec.get("target_model") or ""))
+            if want_canon and rec_model and rec_model != want_canon:
+                continue
+            degraded.add(str(aid))
+        return degraded
+
+    def clear_account_health(self, account_id: Optional[str] = None) -> None:
+        """Clear cached degradation fingerprint results for one or all accounts."""
+        if self.state_path.is_file():
+            self._load()
+        health_map = self._data.setdefault("account_health", {})
+        if not isinstance(health_map, dict):
+            self._data["account_health"] = {}
+        elif account_id:
+            health_map.pop(str(account_id).strip(), None)
+        else:
+            health_map.clear()
+        self._save()
 
     def get_summary(self, now: Optional[float] = None) -> dict[str, Any]:
         ts = float(time.time() if now is None else now)

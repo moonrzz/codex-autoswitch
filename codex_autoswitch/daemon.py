@@ -309,6 +309,27 @@ class AutoSwitchDaemon:
         self.last_action: Optional[dict[str, Any]] = None
         self._stop_event: Optional[threading.Event] = None
 
+    def _get_degraded_account_ids(self, now: float) -> set[str]:
+        if not getattr(self.config, "degradation_enabled", True):
+            return set()
+        if not getattr(self.config, "degradation_avoid_degraded", True):
+            return set()
+        reload_fn = getattr(self.state, "reload", None)
+        if callable(reload_fn):
+            try:
+                reload_fn()
+            except Exception:
+                pass
+        getter = getattr(self.state, "get_degraded_account_ids", None)
+        if not callable(getter):
+            return set()
+        ttl_sec = max(5, int(getattr(self.config, "degradation_cache_ttl_min", 60))) * 60.0
+        target_model = str(getattr(self.config, "degradation_target_model", "gpt-6.3-astra") or "gpt-6.3-astra")
+        try:
+            return set(getter(now, ttl_sec=ttl_sec, target_model=target_model))
+        except Exception:
+            return set()
+
     def update_config(self, new_config: AppConfig) -> None:
         """Hot-update runtime configuration (e.g. pool selection or cooldowns from GUI)."""
         self.config = new_config
@@ -545,12 +566,14 @@ class AutoSwitchDaemon:
         cached_quotas = self._load_cached_quotas(accounts)
 
         refresh_fn = None if dry_run else (lambda aid: self.cockpit.get_quota(aid, refresh=True))
+        degraded_ids = self._get_degraded_account_ids(now)
         selected = select_best_candidate(
             accounts,
             cached_quotas,
             status.bound_account_id,
             self.config,
             refresh_fn=refresh_fn,
+            degraded_account_ids=degraded_ids,
         )
         if selected is None:
             retry_delay = max(30.0, min(300.0, float(self.config.min_switch_interval_sec)))
@@ -570,6 +593,17 @@ class AutoSwitchDaemon:
 
         target_acc, target_quota = selected
         target_label = f"{target_acc.id} ({mask_email(target_acc.email)})"
+        if degraded_ids and target_acc.id in degraded_ids:
+            self.logger.warning(
+                "All eligible candidate accounts are currently marked suspected-degraded; falling back to %s",
+                target_label,
+            )
+        elif degraded_ids:
+            self.logger.info(
+                "Candidate selection deprioritized %d suspected-degraded account(s) for %s",
+                len(degraded_ids),
+                getattr(self.config, "degradation_target_model", "gpt-6.3-astra"),
+            )
         self.logger.info(
             "Detected 5h limit on thread %s (turn %s). Selected target %s (5h=%s%%, 7d=%s%%, reset_credits=%d)",
             event.thread_id,
@@ -796,12 +830,14 @@ class AutoSwitchDaemon:
                     return None
 
         refresh_fn = None if dry_run else (lambda aid: self.cockpit.get_quota(aid, refresh=True))
+        degraded_ids = self._get_degraded_account_ids(now)
         selected = select_best_candidate(
             accounts,
             cached_quotas,
             status.bound_account_id,
             self.config,
             refresh_fn=refresh_fn,
+            degraded_account_ids=degraded_ids,
         )
         if selected is None:
             self._proactive_last_thread_turn = marker
@@ -995,12 +1031,14 @@ class AutoSwitchDaemon:
         else:
             cached_quotas = self._load_cached_quotas(accounts)
             refresh_fn = None if dry_run else (lambda aid: self.cockpit.get_quota(aid, refresh=True))
+            degraded_ids = self._get_degraded_account_ids(now)
             selected = select_best_candidate(
                 accounts,
                 cached_quotas,
                 status.bound_account_id,
                 self.config,
                 refresh_fn=refresh_fn,
+                degraded_account_ids=degraded_ids,
             )
             if selected is None:
                 raise RuntimeError("No eligible target account found with sufficient 5h/7d quota")

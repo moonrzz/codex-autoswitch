@@ -548,15 +548,20 @@ class TestAppBackendBridge(unittest.TestCase):
                     exposed.append(name)
 
                 expected = {
+                    "cancel_degradation_scan",
+                    "clear_degradation_cache",
                     "clear_logs",
                     "get_logs",
                     "get_snapshot",
                     "manual_switch",
                     "manual_wake",
                     "open_logs_folder",
+                    "probe_account",
                     "refresh_account_quota",
+                    "refresh_modeldial_status",
                     "refresh_pool_quotas",
                     "reset_config_defaults",
+                    "scan_pool_degradation",
                     "set_pool_selection",
                     "start_watcher",
                     "stop_watcher",

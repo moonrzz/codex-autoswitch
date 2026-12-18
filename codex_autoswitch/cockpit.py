@@ -331,18 +331,21 @@ def _candidate_rank_key(
     quota: AccountQuota,
     *,
     prefer_reset_credits: bool = True,
-) -> tuple[int, int, int, int, int, str]:
+    is_degraded: bool = False,
+) -> tuple[int, int, int, int, int, int, str]:
+    not_degraded = 0 if is_degraded else 1
     hourly_pct = quota.hourly.remaining_percent if quota.hourly and quota.hourly.remaining_percent is not None else -1
     weekly_pct = quota.weekly.remaining_percent if quota.weekly and quota.weekly.remaining_percent is not None else -1
     credits = int(quota.reset_credits_available or 0)
     reset_at = quota.hourly.reset_at if quota.hourly and quota.hourly.reset_at is not None else 0
     if prefer_reset_credits:
-        # Eligible accounts with reset credits (>0) ALWAYS outrank 0-credit accounts;
-        # within the same tier, prefer higher 5h quota, then more reset credits, then higher 7d quota.
+        # Healthy/non-degraded accounts ALWAYS outrank suspected-degraded accounts;
+        # within the same health tier, eligible accounts with reset credits (>0) outrank 0-credit accounts,
+        # then higher 5h quota, more reset credits, and higher 7d quota.
         has_reset_credits = 1 if credits > 0 else 0
-        return (has_reset_credits, hourly_pct, credits, weekly_pct, reset_at, account.id)
-    # Fallback: higher 5h/7d percentages first, then reset credits.
-    return (0, hourly_pct, weekly_pct, credits, reset_at, account.id)
+        return (not_degraded, has_reset_credits, hourly_pct, credits, weekly_pct, reset_at, account.id)
+    # Fallback: non-degraded first, then higher 5h/7d percentages, then reset credits.
+    return (not_degraded, 0, hourly_pct, weekly_pct, credits, reset_at, account.id)
 
 
 def is_quota_eligible(
@@ -361,11 +364,14 @@ def select_best_candidate(
     current_account_id: Optional[str],
     config: AppConfig,
     refresh_fn: Optional[Callable[[str], AccountQuota]] = None,
+    degraded_account_ids: Optional[set[str]] = None,
 ) -> Optional[tuple[CockpitAccount, AccountQuota]]:
-    """Select the highest-quota eligible target account, optionally refreshing top candidates on demand."""
+    """Select the highest-quota eligible target account, deprioritizing suspected-degraded accounts."""
     pool_mode = str(getattr(config, "pool_mode", "all") or "all").strip().lower()
     allowed = set(config.allowed_account_ids)
     excluded = set(config.excluded_account_ids)
+    avoid_degraded = bool(getattr(config, "degradation_avoid_degraded", True))
+    degraded_set = set(degraded_account_ids or ()) if avoid_degraded else set()
 
     pool: list[CockpitAccount] = []
     for acc in accounts:
@@ -393,7 +399,12 @@ def select_best_candidate(
 
     prefer_reset = bool(getattr(config, "prefer_reset_credits", True))
     cached_eligible.sort(
-        key=lambda pair: _candidate_rank_key(pair[0], pair[1], prefer_reset_credits=prefer_reset),
+        key=lambda pair: _candidate_rank_key(
+            pair[0],
+            pair[1],
+            prefer_reset_credits=prefer_reset,
+            is_degraded=(pair[0].id in degraded_set),
+        ),
         reverse=True,
     )
 
@@ -407,19 +418,20 @@ def select_best_candidate(
     if not shortlist:
         # Fallback: if cached quotas are stale or past resetAt, refresh up to refresh_top_candidates.
         now_sec = time.time()
-        recoverable: list[tuple[int, CockpitAccount]] = []
+        recoverable: list[tuple[int, int, CockpitAccount]] = []
         for acc in pool:
             q = quotas.get(acc.id)
+            not_deg = 0 if acc.id in degraded_set else 1
             if q is None or q.status in ("stale", "unavailable"):
-                recoverable.append((1, acc))
+                recoverable.append((not_deg, 1, acc))
             elif (
                 q.hourly is not None
                 and q.hourly.reset_at is not None
                 and q.hourly.reset_at <= now_sec
             ):
-                recoverable.append((2, acc))
-        recoverable.sort(key=lambda item: (item[0], item[1].id), reverse=True)
-        shortlist = [acc for _, acc in recoverable[: config.refresh_top_candidates]]
+                recoverable.append((not_deg, 2, acc))
+        recoverable.sort(key=lambda item: (item[0], item[1], item[2].id), reverse=True)
+        shortlist = [acc for _, _, acc in recoverable[: config.refresh_top_candidates]]
 
     refreshed_eligible: list[tuple[CockpitAccount, AccountQuota]] = []
     for acc in shortlist:
@@ -434,7 +446,12 @@ def select_best_candidate(
         return None
 
     refreshed_eligible.sort(
-        key=lambda pair: _candidate_rank_key(pair[0], pair[1], prefer_reset_credits=prefer_reset),
+        key=lambda pair: _candidate_rank_key(
+            pair[0],
+            pair[1],
+            prefer_reset_credits=prefer_reset,
+            is_degraded=(pair[0].id in degraded_set),
+        ),
         reverse=True,
     )
     return refreshed_eligible[0]

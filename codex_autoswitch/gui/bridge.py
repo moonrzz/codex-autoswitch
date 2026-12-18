@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import threading
 import time
 from collections import deque
@@ -34,6 +35,13 @@ from ..cockpit import (
 from ..codex_monitor import CodexMonitor, ThreadActivity
 from ..config import AppConfig, load_config, save_config
 from ..daemon import AutoSwitchDaemon, run_doctor
+from ..degradation import (
+    MODELDIAL_STATUS_PAGE_URL,
+    CodexFingerprintProber,
+    FingerprintAssetManager,
+    ModelDialStatusClient,
+    canonical_model_id,
+)
 from ..discovery import (
     check_codex_uri_registered,
     find_cockpit_cli,
@@ -116,6 +124,72 @@ def _dedupe_ids(values: Any) -> list[str]:
     return out
 
 
+def _format_account_health(
+    raw: Optional[dict[str, Any]],
+    *,
+    now: float,
+    ttl_sec: float,
+    target_model: str,
+) -> dict[str, Any]:
+    want_canon = canonical_model_id(target_model)
+    if not isinstance(raw, dict) or not raw:
+        return {
+            "verdict": "unchecked",
+            "is_fresh": False,
+            "is_degraded": False,
+            "target_model": target_model,
+            "target_rank": None,
+            "predicted_model": None,
+            "predicted_label": None,
+            "top_candidates": [],
+            "supplemental_top1": None,
+            "margin": None,
+            "probes_used": 0,
+            "probes_sent": 0,
+            "output_tokens": 0,
+            "elapsed_sec": None,
+            "checked_at": None,
+            "source": None,
+            "error": None,
+        }
+    verdict = str(raw.get("verdict") or "unchecked")
+    checked_at = raw.get("checked_at")
+    age: Optional[float] = None
+    if checked_at is not None:
+        try:
+            age = float(now) - float(checked_at)
+        except (TypeError, ValueError):
+            age = None
+    rec_model = str(raw.get("target_model") or target_model)
+    same_model = not want_canon or canonical_model_id(rec_model) == want_canon
+    is_fresh = bool(
+        same_model
+        and age is not None
+        and -300.0 <= age <= max(60.0, float(ttl_sec))
+        and verdict not in ("unchecked", "error")
+    )
+    is_degraded = bool(is_fresh and verdict == "mismatch")
+    return {
+        "verdict": verdict,
+        "is_fresh": is_fresh,
+        "is_degraded": is_degraded,
+        "target_model": rec_model,
+        "target_rank": raw.get("target_rank"),
+        "predicted_model": raw.get("predicted_model"),
+        "predicted_label": raw.get("predicted_label"),
+        "top_candidates": list(raw.get("top_candidates") or [])[:3],
+        "supplemental_top1": raw.get("supplemental_top1"),
+        "margin": raw.get("margin"),
+        "probes_used": int(raw.get("probes_used") or 0),
+        "probes_sent": int(raw.get("probes_sent") or 0),
+        "output_tokens": int(raw.get("output_tokens") or 0),
+        "elapsed_sec": raw.get("elapsed_sec"),
+        "checked_at": float(checked_at) if checked_at is not None else None,
+        "source": raw.get("source"),
+        "error": _sanitize_text(str(raw["error"])) if raw.get("error") else None,
+    }
+
+
 class AppBackend:
     """Thread-safe facade exposed to pywebview via `js_api`.
 
@@ -139,6 +213,9 @@ class AppBackend:
         doctor_fn: Optional[Callable[[AppConfig], dict[str, Any]]] = None,
         time_fn: Optional[Callable[[], float]] = None,
         open_folder_fn: Optional[Callable[[str], None]] = None,
+        status_client_factory: Optional[Callable[[AppConfig], ModelDialStatusClient]] = None,
+        prober_factory: Optional[Callable[[AppConfig], Optional[CodexFingerprintProber]]] = None,
+        random_fn: Optional[Callable[[float, float], float]] = None,
         account_refresh_cooldown_sec: float = 15.0,
         pool_refresh_cooldown_sec: float = 60.0,
         auto_start_sync: bool = False,
@@ -146,11 +223,14 @@ class AppBackend:
         self._lock = threading.RLock()
         self._sync_op_lock = threading.Lock()
         self._time_fn = time_fn or time.time
+        self._random_fn = random_fn or random.uniform
         self._get_pids_fn = get_pids_fn or get_running_codex_pids
         self._check_uri_fn = check_uri_fn or check_codex_uri_registered
         self._find_codex_cli_fn = find_codex_cli_fn or find_codex_cli
         self._doctor_fn = doctor_fn or run_doctor
         self._open_folder_fn = open_folder_fn or self._default_open_folder
+        self._status_client_factory = status_client_factory
+        self._prober_factory = prober_factory
         self._account_refresh_cooldown_sec = max(0.0, float(account_refresh_cooldown_sec))
         self._pool_refresh_cooldown_sec = max(0.0, float(pool_refresh_cooldown_sec))
 
@@ -216,6 +296,33 @@ class AppBackend:
         self._sync_stop_event = threading.Event()
         self._sync_wake_event = threading.Event()
         self._sync_thread: Optional[threading.Thread] = None
+
+        # ModelDial live status & local degradation fingerprint probe state
+        self._modeldial_status: Optional[dict[str, Any]] = None
+        self._modeldial_refreshing: bool = False
+        self._modeldial_last_force_at: float = 0.0
+        self._probe_lock = threading.Lock()
+        self._probe_thread: Optional[threading.Thread] = None
+        self._probe_stop_event = threading.Event()
+        self._probe_busy: bool = False
+        self._probe_mode: str = "idle"
+        self._probe_current_account_id: Optional[str] = None
+        self._probe_progress_done: int = 0
+        self._probe_progress_total: int = 0
+        self._probe_round_done: int = 0
+        self._probe_round_total: int = 0
+        self._probe_message: str = ""
+        self._probe_last_summary: Optional[str] = None
+        self._next_auto_scan_at: Optional[float] = None
+        self._auto_scan_stop_event = threading.Event()
+        self._auto_scan_wake_event = threading.Event()
+        self._auto_scan_thread: Optional[threading.Thread] = None
+
+        # Load any existing disk-cached ModelDial live status (0 network calls)
+        try:
+            self._modeldial_status = self._make_status_client(self._config).get_cached()
+        except Exception:
+            self._modeldial_status = None
 
         if auto_start_sync:
             self.start_background_sync()
@@ -311,6 +418,34 @@ class AppBackend:
         state_file = self._resolve_runtime_path(config.state_path, "data/state.json")
         return StateStore(state_file)
 
+    def _fingerprint_cache_dir(self, config: AppConfig) -> Path:
+        state_file = self._resolve_runtime_path(config.state_path, "data/state.json")
+        return state_file.parent / "fingerprint"
+
+    def _make_status_client(self, config: AppConfig) -> ModelDialStatusClient:
+        if self._status_client_factory is not None:
+            return self._status_client_factory(config)
+        state_file = self._resolve_runtime_path(config.state_path, "data/state.json")
+        cache_file = state_file.parent / "modeldial_status_cache.json"
+        return ModelDialStatusClient(cache_path=cache_file, time_fn=self._time_fn)
+
+    def _make_asset_manager(self, config: AppConfig) -> FingerprintAssetManager:
+        return FingerprintAssetManager(self._fingerprint_cache_dir(config), logger=self._logger)
+
+    def _make_prober(self, config: AppConfig) -> Optional[CodexFingerprintProber]:
+        if self._prober_factory is not None:
+            return self._prober_factory(config)
+        codex_cli = self._find_codex_cli_fn(config.codex_cli_path)
+        if codex_cli is None:
+            return None
+        return CodexFingerprintProber(
+            codex_cli=codex_cli,
+            asset_manager=self._make_asset_manager(config),
+            codex_home=resolve_codex_home(config.codex_home),
+            logger=self._logger,
+            time_fn=self._time_fn,
+        )
+
     # ------------------------------------------------------------------
     # Lifecycle hooks for app.py (hidden from pywebview JS API)
     # ------------------------------------------------------------------
@@ -340,27 +475,47 @@ class AppBackend:
 
     def start_background_sync(self) -> None:
         with self._lock:
-            if self._sync_thread is not None and self._sync_thread.is_alive():
-                return
-            self._sync_stop_event.clear()
-            self._sync_wake_event.clear()
-            thread = threading.Thread(
-                target=self._sync_loop,
-                name="codex-autoswitch-sync",
-                daemon=True,
-            )
-            self._sync_thread = thread
-            thread.start()
+            if self._sync_thread is None or not self._sync_thread.is_alive():
+                self._sync_stop_event.clear()
+                self._sync_wake_event.clear()
+                thread = threading.Thread(
+                    target=self._sync_loop,
+                    name="codex-autoswitch-sync",
+                    daemon=True,
+                )
+                self._sync_thread = thread
+                thread.start()
+            if self._auto_scan_thread is None or not self._auto_scan_thread.is_alive():
+                self._auto_scan_stop_event.clear()
+                self._auto_scan_wake_event.clear()
+                scan_thread = threading.Thread(
+                    target=self._auto_scan_loop,
+                    name="codex-autoswitch-degradation-scheduler",
+                    daemon=True,
+                )
+                self._auto_scan_thread = scan_thread
+                scan_thread.start()
 
     start_background_sync._serializable = False  # type: ignore[attr-defined]
 
     def stop_background_sync(self, timeout: float = 3.0) -> None:
         self._sync_stop_event.set()
         self._sync_wake_event.set()
+        self._auto_scan_stop_event.set()
+        self._auto_scan_wake_event.set()
+        self._probe_stop_event.set()
         thread = self._sync_thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=max(0.1, float(timeout)))
         self._sync_thread = None
+        scan_thread = self._auto_scan_thread
+        if scan_thread is not None and scan_thread.is_alive() and scan_thread is not threading.current_thread():
+            scan_thread.join(timeout=max(0.1, float(timeout)))
+        self._auto_scan_thread = None
+        probe_thread = self._probe_thread
+        if probe_thread is not None and probe_thread.is_alive() and probe_thread is not threading.current_thread():
+            probe_thread.join(timeout=max(0.1, float(timeout)))
+        self._probe_thread = None
 
     stop_background_sync._serializable = False  # type: ignore[attr-defined]
 
@@ -405,6 +560,20 @@ class AppBackend:
         cfg = self._config
         current_id = self._current_account_id
 
+        now = float(self._time_fn())
+        # Read persistent state summary & cached degradation health
+        try:
+            st_store = self._make_state_store(cfg)
+            raw_state = st_store.get_summary(now=now)
+            health_map = st_store.get_all_account_health()
+        except Exception:
+            raw_state = {}
+            health_map = {}
+
+        ttl_sec = max(5, int(cfg.degradation_cache_ttl_min)) * 60.0
+        target_model = str(cfg.degradation_target_model or "gpt-6.3-astra")
+        health_counts = {"healthy": 0, "near": 0, "degraded": 0, "unchecked": 0}
+
         email_map: dict[str, str] = {}
         account_rows: list[dict[str, Any]] = []
         selected_ids: list[str] = []
@@ -438,6 +607,24 @@ class AppBackend:
             if in_pool and hourly_rem is not None and quota_status in ("available", "stale"):
                 combined_hourly += int(hourly_rem)
 
+            health_obj = _format_account_health(
+                health_map.get(acc.id),
+                now=now,
+                ttl_sec=ttl_sec,
+                target_model=target_model,
+            )
+            if health_obj["is_fresh"]:
+                if health_obj["verdict"] == "match":
+                    health_counts["healthy"] += 1
+                elif health_obj["verdict"] == "near":
+                    health_counts["near"] += 1
+                elif health_obj["verdict"] == "mismatch":
+                    health_counts["degraded"] += 1
+                else:
+                    health_counts["unchecked"] += 1
+            else:
+                health_counts["unchecked"] += 1
+
             account_rows.append(
                 {
                     "id": acc.id,
@@ -454,6 +641,7 @@ class AppBackend:
                     "weekly_reset_at": weekly_reset,
                     "reset_credits_available": reset_credits,
                     "eligible": eligible,
+                    "health": health_obj,
                 }
             )
 
@@ -477,12 +665,6 @@ class AppBackend:
                     "primary_resets_at": rl.primary_resets_at if rl is not None else None,
                 }
             )
-
-        # Read persistent state summary
-        try:
-            raw_state = self._make_state_store(cfg).get_summary(now=float(self._time_fn()))
-        except Exception:
-            raw_state = {}
 
         recent_switches_sanitized: list[dict[str, Any]] = []
         for rec in raw_state.get("recent_switches", []) or []:
@@ -533,6 +715,25 @@ class AppBackend:
         else:
             status_text = "自动守护未启动"
 
+        try:
+            asset_info = self._make_asset_manager(cfg).get_info(target_model=target_model)
+        except Exception:
+            asset_info = {"ready": False, "model_count": 0, "target_supported": None}
+
+        modeldial_status = (
+            dict(self._modeldial_status)
+            if isinstance(self._modeldial_status, dict)
+            else {
+                "available": False,
+                "product": "codex",
+                "source_url": MODELDIAL_STATUS_PAGE_URL,
+                "official_health": "unknown",
+                "fingerprint_status": "unknown",
+                "error": None,
+            }
+        )
+        modeldial_status["refreshing"] = bool(self._modeldial_refreshing)
+
         return {
             "app_version": __version__,
             "cockpit_connected": bool(self._cockpit_connected),
@@ -559,6 +760,25 @@ class AppBackend:
                 "selected_count": len(selected_ids),
                 "total_count": len(account_rows),
                 "combined_hourly_percent": combined_hourly,
+            },
+            "modeldial_status": modeldial_status,
+            "degradation": {
+                "enabled": bool(cfg.degradation_enabled),
+                "target_model": target_model,
+                "busy": bool(self._probe_busy),
+                "mode": self._probe_mode,
+                "current_account_id": self._probe_current_account_id,
+                "progress_done": int(self._probe_progress_done),
+                "progress_total": int(self._probe_progress_total),
+                "round_done": int(self._probe_round_done),
+                "round_total": int(self._probe_round_total),
+                "message": self._probe_message,
+                "last_summary": self._probe_last_summary,
+                "next_auto_scan_at": self._next_auto_scan_at,
+                "asset_ready": bool(asset_info.get("ready", False)),
+                "asset_model_count": int(asset_info.get("model_count", 0) or 0),
+                "target_supported": asset_info.get("target_supported"),
+                "counts": health_counts,
             },
             "accounts": account_rows,
             "threads": thread_rows,
@@ -681,11 +901,40 @@ class AppBackend:
             self._notify_ui(snapshot)
             return snapshot
 
+    def _maybe_refresh_modeldial_background(self) -> None:
+        with self._lock:
+            cfg = AppConfig.from_dict(self._config.to_dict())
+            if not cfg.modeldial_status_enabled or self._modeldial_refreshing:
+                return
+            cached = self._modeldial_status
+            ttl_sec = max(5, int(cfg.modeldial_status_interval_min)) * 60.0
+            now = float(self._time_fn())
+            if cached and cached.get("available") and (now - float(cached.get("fetched_at") or 0.0)) < ttl_sec:
+                return
+            self._modeldial_refreshing = True
+
+        def _worker() -> None:
+            try:
+                client = self._make_status_client(cfg)
+                st = client.get_status(ttl_sec=ttl_sec, force=False)
+                with self._lock:
+                    self._modeldial_status = st
+                    self._modeldial_refreshing = False
+                    snap = self._build_snapshot_locked()
+                self._notify_ui(snap)
+            except Exception as exc:
+                self._logger.debug("ModelDial background status fetch failed: %s", exc)
+                with self._lock:
+                    self._modeldial_refreshing = False
+
+        threading.Thread(target=_worker, name="modeldial-status-fetch", daemon=True).start()
+
     def _sync_loop(self) -> None:
         # Initial sync immediately upon startup
         while not self._sync_stop_event.is_set():
             try:
                 self._perform_cached_sync()
+                self._maybe_refresh_modeldial_background()
             except Exception as exc:
                 self._logger.error("Background Cockpit sync error: %s", _sanitize_text(str(exc)))
                 with self._lock:
@@ -698,16 +947,28 @@ class AppBackend:
             self._sync_wake_event.wait(timeout=interval)
 
     def _on_watcher_cycle(self, result: Optional[dict[str, Any]]) -> None:
+        to_check_account_id: Optional[str] = None
         with self._lock:
             if self._watcher_daemon is not None:
                 self._watcher_last_scan_at = self._watcher_daemon.last_scan_at
                 if result is not None:
                     self._watcher_last_action = result
+            cfg = AppConfig.from_dict(self._config.to_dict())
+            if (
+                isinstance(result, dict)
+                and cfg.degradation_enabled
+                and cfg.degradation_check_after_switch
+                and result.get("action") in ("switched", "proactive_switch")
+                and result.get("to_account_id")
+            ):
+                to_check_account_id = str(result["to_account_id"])
             snapshot = self._build_snapshot_locked()
         if result is not None:
             # A real or dry-run action occurred; refresh cached snapshot asynchronously.
             self._sync_wake_event.set()
         self._notify_ui(snapshot)
+        if to_check_account_id:
+            self._schedule_post_switch_probe(to_check_account_id)
 
     # ------------------------------------------------------------------
     # Public pywebview js_api methods (exact 14-method contract)
@@ -999,6 +1260,7 @@ class AppBackend:
 
             if interval_changed:
                 self._sync_wake_event.set()
+            self._auto_scan_wake_event.set()
 
             self._logger.info("Configuration updated and saved (%d fields)", len(partial_dict))
             self._notify_ui(snapshot)
@@ -1080,6 +1342,14 @@ class AppBackend:
                 send_continue=bool(send_continue),
             )
             snapshot = self._perform_cached_sync()
+            if (
+                not dry_run
+                and cfg.degradation_enabled
+                and cfg.degradation_check_after_switch
+                and isinstance(result, dict)
+                and result.get("to_account_id")
+            ):
+                self._schedule_post_switch_probe(str(result["to_account_id"]))
             return _ok({"result": result, "snapshot": snapshot})
         except Exception as exc:
             return _err(exc)
@@ -1157,5 +1427,540 @@ class AppBackend:
             log_dir.mkdir(parents=True, exist_ok=True)
             self._open_folder_fn(str(log_dir))
             return _ok({"path": str(log_dir)})
+        except Exception as exc:
+            return _err(exc)
+
+    # ------------------------------------------------------------------
+    # ModelDial Live Status & Local Degradation Fingerprint Probing
+    # ------------------------------------------------------------------
+
+    def _has_running_codex_threads(self, cfg: AppConfig) -> bool:
+        try:
+            monitor = self._make_monitor(cfg)
+            threads = monitor.list_recent_user_threads(limit=10)
+            return any(bool(th.is_running) for th in threads)
+        except Exception:
+            return False
+
+    def _account_label_locked(self, account_id: Optional[str]) -> str:
+        if not account_id:
+            return "<unknown>"
+        for acc in self._accounts:
+            if acc.id == account_id:
+                return mask_email(acc.email)
+        return str(account_id)
+
+    def _schedule_post_switch_probe(self, account_id: str) -> None:
+        aid = str(account_id or "").strip()
+        if not aid:
+            return
+        with self._lock:
+            cfg = AppConfig.from_dict(self._config.to_dict())
+            if not cfg.degradation_enabled or not cfg.degradation_check_after_switch:
+                return
+            if self._probe_busy:
+                return
+        # Skip if already fresh within TTL
+        try:
+            now = float(self._time_fn())
+            rec = self._make_state_store(cfg).get_account_health(aid)
+            formatted = _format_account_health(
+                rec,
+                now=now,
+                ttl_sec=max(5, int(cfg.degradation_cache_ttl_min)) * 60.0,
+                target_model=cfg.degradation_target_model,
+            )
+            if formatted["is_fresh"]:
+                return
+        except Exception:
+            pass
+
+        def _delayed() -> None:
+            if self._sync_stop_event.wait(timeout=3.0):
+                return
+            self._start_probe_worker(
+                account_ids=[aid],
+                mode="post_switch",
+                allow_switch=False,
+            )
+
+        threading.Thread(target=_delayed, name="post-switch-degradation-probe", daemon=True).start()
+
+    def _auto_scan_loop(self) -> None:
+        """Low-frequency idle scheduler for staggered multi-account degradation inspection."""
+        while not self._auto_scan_stop_event.is_set():
+            with self._lock:
+                cfg = AppConfig.from_dict(self._config.to_dict())
+                enabled = bool(cfg.degradation_enabled and cfg.degradation_auto_scan_enabled)
+                interval_sec = max(30, int(cfg.degradation_auto_scan_interval_min)) * 60.0
+
+            if not enabled:
+                with self._lock:
+                    changed = self._next_auto_scan_at is not None
+                    self._next_auto_scan_at = None
+                    snap = self._build_snapshot_locked() if changed else None
+                if snap is not None:
+                    self._notify_ui(snap)
+                self._auto_scan_wake_event.clear()
+                self._auto_scan_wake_event.wait(timeout=30.0)
+                continue
+
+            now = float(self._time_fn())
+            with self._lock:
+                next_at = self._next_auto_scan_at
+                if next_at is None or next_at > now + interval_sec + 1200.0:
+                    jitter = float(self._random_fn(-300.0, 600.0))
+                    next_at = now + max(900.0, interval_sec + jitter)
+                    self._next_auto_scan_at = next_at
+                    snap = self._build_snapshot_locked()
+                else:
+                    snap = None
+            if snap is not None:
+                self._notify_ui(snap)
+
+            wait_sec = max(0.0, next_at - float(self._time_fn()))
+            if wait_sec > 0.0:
+                self._auto_scan_wake_event.clear()
+                self._auto_scan_wake_event.wait(timeout=min(wait_sec, 30.0))
+                continue
+
+            # Scheduled scan due: check safety preconditions first
+            with self._lock:
+                cfg = AppConfig.from_dict(self._config.to_dict())
+                busy = self._probe_busy
+                connected = self._cockpit_connected
+
+            if not (cfg.degradation_enabled and cfg.degradation_auto_scan_enabled):
+                continue
+
+            if not connected or busy or self._has_running_codex_threads(cfg):
+                # Defer gently by 5 minutes without interrupting active work
+                with self._lock:
+                    self._next_auto_scan_at = float(self._time_fn()) + 300.0
+                    snap = self._build_snapshot_locked()
+                self._notify_ui(snap)
+                continue
+
+            # Schedule next cycle before kicking off this run
+            jitter = float(self._random_fn(-300.0, 600.0))
+            with self._lock:
+                self._next_auto_scan_at = float(self._time_fn()) + max(900.0, interval_sec + jitter)
+            self._logger.info("Starting scheduled idle degradation scan for expired in-pool accounts...")
+            self._start_pool_scan_internal(
+                only_expired=True,
+                max_accounts=cfg.degradation_max_accounts_per_scan,
+                mode="scheduled_scan",
+            )
+
+    def _build_scan_targets(
+        self,
+        cfg: AppConfig,
+        *,
+        only_expired: bool,
+        max_accounts: Optional[int],
+    ) -> list[str]:
+        now = float(self._time_fn())
+        ttl_sec = max(5, int(cfg.degradation_cache_ttl_min)) * 60.0
+        target_model = str(cfg.degradation_target_model or "gpt-6.3-astra")
+        try:
+            health_map = self._make_state_store(cfg).get_all_account_health()
+        except Exception:
+            health_map = {}
+
+        with self._lock:
+            current_id = self._current_account_id
+            accounts = list(self._accounts)
+            quotas = dict(self._quotas)
+
+        candidates: list[tuple[int, float, int, str]] = []
+        for acc in accounts:
+            if not self._is_account_in_pool(acc.id, cfg):
+                continue
+            q = quotas.get(acc.id)
+            hourly = q.hourly_remaining if q is not None else None
+            # Skip accounts with confirmed 0% 5h quota so we don't trigger limit errors on probe
+            if hourly is not None and hourly <= 0:
+                continue
+            h_obj = _format_account_health(
+                health_map.get(acc.id),
+                now=now,
+                ttl_sec=ttl_sec,
+                target_model=target_model,
+            )
+            if only_expired and h_obj["is_fresh"]:
+                continue
+            is_cur = 0 if (current_id and acc.id == current_id) else 1
+            checked_at = float(h_obj["checked_at"] or 0.0)
+            hourly_sort = -(hourly if hourly is not None else 50)
+            candidates.append((is_cur, checked_at, hourly_sort, acc.id))
+
+        # Order: current account first (0 switch), then oldest/never-checked, then highest quota
+        candidates.sort()
+        ordered = [aid for _, _, _, aid in candidates]
+        cap = cfg.degradation_max_accounts_per_scan if max_accounts is None else int(max_accounts)
+        if cap > 0:
+            ordered = ordered[:cap]
+        return ordered
+
+    def _start_probe_worker(
+        self,
+        *,
+        account_ids: list[str],
+        mode: str,
+        allow_switch: bool,
+    ) -> tuple[bool, str]:
+        if not account_ids:
+            return False, "没有需要检测的账号"
+
+        with self._lock:
+            if self._probe_busy:
+                return False, "当前已有降智检测正在进行，请等待完成或先停止巡检"
+            cfg = AppConfig.from_dict(self._config.to_dict())
+            self._probe_stop_event.clear()
+            self._probe_busy = True
+            self._probe_mode = mode
+            self._probe_current_account_id = account_ids[0]
+            self._probe_progress_done = 0
+            self._probe_progress_total = len(account_ids)
+            self._probe_round_done = 0
+            self._probe_round_total = 2
+            self._probe_message = f"准备检测 {self._account_label_locked(account_ids[0])}…"
+            snap = self._build_snapshot_locked()
+        self._notify_ui(snap)
+
+        def _worker() -> None:
+            original_bound_id: Optional[str] = None
+            switched_away = False
+            cockpit: Optional[CockpitClient] = None
+            done_count = 0
+            match_count = 0
+            degraded_count = 0
+            err_count = 0
+            interrupted_reason: Optional[str] = None
+
+            try:
+                prober = self._make_prober(cfg)
+                if prober is None:
+                    raise RuntimeError("未找到 codex.exe，无法运行降智指纹检测")
+
+                cockpit = self._make_cockpit(cfg)
+                if cockpit is not None:
+                    try:
+                        original_bound_id = cockpit.codex_status().bound_account_id
+                    except Exception:
+                        original_bound_id = self._current_account_id
+                else:
+                    original_bound_id = self._current_account_id
+
+                state_store = self._make_state_store(cfg)
+                active_bound_id = original_bound_id
+
+                for idx, aid in enumerate(account_ids):
+                    if self._probe_stop_event.is_set():
+                        interrupted_reason = "已手动停止巡检"
+                        break
+
+                    with self._lock:
+                        label = self._account_label_locked(aid)
+                        self._probe_current_account_id = aid
+                        self._probe_progress_done = idx
+                        self._probe_round_done = 0
+                        self._probe_round_total = 2
+                        self._probe_message = f"正在检测 ({idx + 1}/{len(account_ids)}) {label}…"
+                        s = self._build_snapshot_locked()
+                    self._notify_ui(s)
+
+                    need_switch = bool(active_bound_id != aid)
+                    if need_switch:
+                        if not allow_switch:
+                            self._logger.info("Skipping post-switch probe for %s (account changed)", aid)
+                            continue
+                        if cockpit is None:
+                            raise RuntimeError("未找到 Cockpit CLI，无法切换检测非当前账号")
+                        if self._has_running_codex_threads(cfg):
+                            interrupted_reason = "检测到 Codex 正在执行任务，已暂停非当前账号巡检"
+                            self._logger.warning(interrupted_reason)
+                            break
+
+                        self._logger.info(
+                            "Degradation scan switching silently (no desktop relaunch) to %s (%s)",
+                            aid,
+                            label,
+                        )
+                        cockpit.switch_account(aid, launch=False)
+                        active_bound_id = aid
+                        switched_away = True
+                        if self._probe_stop_event.wait(timeout=1.5):
+                            interrupted_reason = "已手动停止巡检"
+                            break
+
+                    def _on_round(done_r: int, total_r: int, _aid: str = aid, _idx: int = idx, _lbl: str = label) -> None:
+                        with self._lock:
+                            self._probe_round_done = done_r
+                            self._probe_round_total = total_r
+                            self._probe_message = (
+                                f"检测 ({_idx + 1}/{len(account_ids)}) {_lbl} · 探针第 {done_r}/{total_r} 轮…"
+                            )
+                            s_r = self._build_snapshot_locked()
+                        self._notify_ui(s_r)
+
+                    try:
+                        res = prober.probe_current_account(
+                            target_model=cfg.degradation_target_model,
+                            reasoning_effort=cfg.degradation_reasoning_effort,
+                            source=mode,
+                            stop_event=self._probe_stop_event,
+                            on_progress=_on_round,
+                        )
+                        state_store.record_account_health(aid, res)
+                        done_count += 1
+                        verdict = str(res.get("verdict") or "")
+                        if verdict in ("match", "near"):
+                            match_count += 1
+                        elif verdict == "mismatch":
+                            degraded_count += 1
+                        else:
+                            err_count += 1
+                        self._logger.info(
+                            "Degradation probe finished for %s (%s): target=%s verdict=%s top1=%s rank=%s probes=%s/%s (%.1fs)",
+                            aid,
+                            label,
+                            cfg.degradation_target_model,
+                            verdict,
+                            res.get("predicted_label") or "-",
+                            res.get("target_rank"),
+                            res.get("probes_used"),
+                            res.get("probes_sent"),
+                            float(res.get("elapsed_sec") or 0.0),
+                        )
+                    except InterruptedError:
+                        interrupted_reason = "已手动停止巡检"
+                        break
+                    except Exception as exc:
+                        err_count += 1
+                        safe_err = _sanitize_text(str(exc))
+                        self._logger.warning("Degradation probe failed for %s (%s): %s", aid, label, safe_err)
+                        try:
+                            state_store.record_account_health(
+                                aid,
+                                {
+                                    "checked_at": float(self._time_fn()),
+                                    "target_model": cfg.degradation_target_model,
+                                    "verdict": "error",
+                                    "error": safe_err,
+                                    "source": mode,
+                                },
+                            )
+                        except Exception:
+                            pass
+
+                    # Staggered anti-risk delay before next account
+                    if idx + 1 < len(account_ids) and not self._probe_stop_event.is_set():
+                        delay = max(3.0, float(cfg.degradation_scan_delay_sec)) + float(
+                            self._random_fn(0.0, 8.0)
+                        )
+                        with self._lock:
+                            self._probe_progress_done = idx + 1
+                            self._probe_message = f"防风控间隔冷却 {delay:.0f}s 后继续下一账号…"
+                            s_w = self._build_snapshot_locked()
+                        self._notify_ui(s_w)
+                        if self._probe_stop_event.wait(timeout=delay):
+                            interrupted_reason = "已手动停止巡检"
+                            break
+            except Exception as exc:
+                safe_err = _sanitize_text(str(exc))
+                interrupted_reason = f"检测失败：{safe_err}"
+                self._logger.error("Degradation probe worker error: %s", safe_err)
+            finally:
+                # CRITICAL: Always restore the originally bound account if we switched during scan!
+                if switched_away and original_bound_id and cockpit is not None:
+                    try:
+                        self._logger.info(
+                            "Restoring originally bound account %s after degradation scan",
+                            original_bound_id,
+                        )
+                        cockpit.switch_account(original_bound_id, launch=False)
+                    except Exception as exc:
+                        self._logger.error(
+                            "Failed to restore original account %s after scan: %s",
+                            original_bound_id,
+                            _sanitize_text(str(exc)),
+                        )
+
+                summary_parts = [f"已完成 {done_count}/{len(account_ids)}"]
+                if match_count:
+                    summary_parts.append(f"满血/相近 {match_count}")
+                if degraded_count:
+                    summary_parts.append(f"疑似降智 {degraded_count}")
+                if err_count:
+                    summary_parts.append(f"异常 {err_count}")
+                if interrupted_reason:
+                    summary_parts.append(interrupted_reason)
+                summary_text = " · ".join(summary_parts)
+
+                with self._lock:
+                    self._probe_busy = False
+                    self._probe_mode = "idle"
+                    self._probe_current_account_id = None
+                    self._probe_progress_done = done_count
+                    self._probe_round_done = 0
+                    self._probe_round_total = 0
+                    self._probe_message = ""
+                    self._probe_last_summary = summary_text
+                    final_snap = self._build_snapshot_locked()
+                self._notify_ui(final_snap)
+
+        thread = threading.Thread(target=_worker, name=f"codex-degradation-{mode}", daemon=True)
+        with self._lock:
+            self._probe_thread = thread
+        thread.start()
+        return True, "started"
+
+    def _start_pool_scan_internal(
+        self,
+        *,
+        only_expired: bool,
+        max_accounts: Optional[int],
+        mode: str,
+    ) -> tuple[bool, str]:
+        with self._lock:
+            cfg = AppConfig.from_dict(self._config.to_dict())
+            current_id = self._current_account_id
+        targets = self._build_scan_targets(
+            cfg,
+            only_expired=only_expired,
+            max_accounts=max_accounts,
+        )
+        if not targets:
+            return False, "当前池内所有可用账号的指纹缓存均在有效期内（如需重测请选择强制全测）"
+        has_non_current = any(aid != current_id for aid in targets)
+        if has_non_current and self._has_running_codex_threads(cfg):
+            # If user is currently running Codex, only probe current account if it's in targets!
+            if current_id and current_id in targets:
+                targets = [current_id]
+                allow_switch = False
+            else:
+                return (
+                    False,
+                    "检测到 Codex 正在执行任务，暂不切换测试其他账号；可等待任务空闲后再巡检全池",
+                )
+        else:
+            allow_switch = True
+        return self._start_probe_worker(account_ids=targets, mode=mode, allow_switch=allow_switch)
+
+    def refresh_modeldial_status(self, force: bool = True) -> dict[str, Any]:
+        """Fetch latest ModelDial Live Status summary (read-only, 60s min force cooldown)."""
+        try:
+            now = float(self._time_fn())
+            with self._lock:
+                cfg = AppConfig.from_dict(self._config.to_dict())
+                if force and self._modeldial_last_force_at > 0.0 and (now - self._modeldial_last_force_at) < 60.0:
+                    if self._modeldial_status is not None:
+                        return _ok(self._build_snapshot_locked())
+                self._modeldial_refreshing = True
+            try:
+                client = self._make_status_client(cfg)
+                ttl_sec = max(5, int(cfg.modeldial_status_interval_min)) * 60.0
+                st = client.get_status(ttl_sec=ttl_sec, force=bool(force))
+                with self._lock:
+                    self._modeldial_status = st
+                    self._modeldial_refreshing = False
+                    if force:
+                        self._modeldial_last_force_at = float(self._time_fn())
+                    snapshot = self._build_snapshot_locked()
+                self._notify_ui(snapshot)
+                return _ok(snapshot)
+            except Exception:
+                with self._lock:
+                    self._modeldial_refreshing = False
+                raise
+        except Exception as exc:
+            return _err(exc)
+
+    def probe_account(self, account_id: Optional[str] = None, force: bool = True) -> dict[str, Any]:
+        """Trigger a local offline degradation fingerprint probe for one account (async)."""
+        try:
+            with self._lock:
+                cfg = AppConfig.from_dict(self._config.to_dict())
+                current_id = self._current_account_id
+                aid = str(account_id or "").strip() or (current_id or "")
+            if not aid:
+                return _err("未指定账号且当前未检测到绑定账号")
+
+            if not force:
+                rec = self._make_state_store(cfg).get_account_health(aid)
+                h = _format_account_health(
+                    rec,
+                    now=float(self._time_fn()),
+                    ttl_sec=max(5, int(cfg.degradation_cache_ttl_min)) * 60.0,
+                    target_model=cfg.degradation_target_model,
+                )
+                if h["is_fresh"]:
+                    with self._lock:
+                        return _ok(self._build_snapshot_locked())
+
+            is_non_current = bool(current_id and aid != current_id)
+            if is_non_current and self._has_running_codex_threads(cfg):
+                return _err(
+                    "检测到 Codex 正在执行任务，为避免中断当前对话，暂不切换测试非当前账号；可先测当前号或等待空闲"
+                )
+
+            ok, msg = self._start_probe_worker(
+                account_ids=[aid],
+                mode="single",
+                allow_switch=True,
+            )
+            if not ok:
+                return _err(msg)
+            with self._lock:
+                snapshot = self._build_snapshot_locked()
+            return _ok(snapshot)
+        except Exception as exc:
+            return _err(exc)
+
+    def scan_pool_degradation(
+        self,
+        only_expired: bool = True,
+        max_accounts: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Start an idle-safe staggered degradation scan across in-pool accounts (async)."""
+        try:
+            ok, msg = self._start_pool_scan_internal(
+                only_expired=bool(only_expired),
+                max_accounts=max_accounts,
+                mode="pool_scan",
+            )
+            if not ok:
+                return _err(msg)
+            with self._lock:
+                snapshot = self._build_snapshot_locked()
+            return _ok(snapshot)
+        except Exception as exc:
+            return _err(exc)
+
+    def cancel_degradation_scan(self) -> dict[str, Any]:
+        """Request immediate cancellation of the active degradation probe/scan."""
+        try:
+            self._probe_stop_event.set()
+            with self._lock:
+                if self._probe_busy:
+                    self._probe_message = "正在停止检测并恢复原绑定账号…"
+                snapshot = self._build_snapshot_locked()
+            self._notify_ui(snapshot)
+            return _ok(snapshot)
+        except Exception as exc:
+            return _err(exc)
+
+    def clear_degradation_cache(self, account_id: Optional[str] = None) -> dict[str, Any]:
+        """Clear persisted degradation fingerprint cache for one account or all accounts."""
+        try:
+            with self._lock:
+                cfg = AppConfig.from_dict(self._config.to_dict())
+            aid = str(account_id).strip() if account_id else None
+            self._make_state_store(cfg).clear_account_health(aid)
+            with self._lock:
+                snapshot = self._build_snapshot_locked()
+            self._notify_ui(snapshot)
+            return _ok(snapshot)
         except Exception as exc:
             return _err(exc)

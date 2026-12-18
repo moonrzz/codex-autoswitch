@@ -55,6 +55,18 @@ class AppConfig:
     codex_cli_path: str = ""
     state_path: str = "data/state.json"
     log_path: str = "data/autoswitch.log"
+    degradation_enabled: bool = True
+    degradation_target_model: str = "gpt-6.3-astra"
+    degradation_reasoning_effort: str = "low"
+    degradation_cache_ttl_min: int = 60
+    degradation_check_after_switch: bool = True
+    degradation_avoid_degraded: bool = True
+    degradation_auto_scan_enabled: bool = False
+    degradation_auto_scan_interval_min: int = 90
+    degradation_scan_delay_sec: float = 12.0
+    degradation_max_accounts_per_scan: int = 4
+    modeldial_status_enabled: bool = True
+    modeldial_status_interval_min: int = 10
 
     def __post_init__(self) -> None:
         self.poll_interval_sec = max(0.5, float(self.poll_interval_sec))
@@ -96,6 +108,29 @@ class AppConfig:
         self.codex_cli_path = str(self.codex_cli_path or "").strip()
         self.state_path = str(self.state_path or "data/state.json").strip()
         self.log_path = str(self.log_path or "data/autoswitch.log").strip()
+        self.degradation_enabled = bool(self.degradation_enabled)
+        self.degradation_target_model = (
+            str(self.degradation_target_model or "gpt-6.3-astra").strip() or "gpt-6.3-astra"
+        )
+        effort = str(self.degradation_reasoning_effort or "low").strip().lower()
+        self.degradation_reasoning_effort = (
+            effort if effort in ("low", "medium", "high", "xhigh", "default", "none") else "low"
+        )
+        self.degradation_cache_ttl_min = max(5, min(1440, int(self.degradation_cache_ttl_min)))
+        self.degradation_check_after_switch = bool(self.degradation_check_after_switch)
+        self.degradation_avoid_degraded = bool(self.degradation_avoid_degraded)
+        self.degradation_auto_scan_enabled = bool(self.degradation_auto_scan_enabled)
+        self.degradation_auto_scan_interval_min = max(
+            30, min(720, int(self.degradation_auto_scan_interval_min))
+        )
+        self.degradation_scan_delay_sec = max(3.0, min(120.0, float(self.degradation_scan_delay_sec)))
+        self.degradation_max_accounts_per_scan = max(
+            0, min(50, int(self.degradation_max_accounts_per_scan))
+        )
+        self.modeldial_status_enabled = bool(self.modeldial_status_enabled)
+        self.modeldial_status_interval_min = max(
+            5, min(120, int(self.modeldial_status_interval_min))
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

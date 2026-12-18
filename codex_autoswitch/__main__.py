@@ -15,6 +15,7 @@ from .cockpit import CockpitClient, CockpitError, mask_email
 from .codex_monitor import CodexMonitor
 from .config import AppConfig, load_config
 from .daemon import AutoSwitchDaemon, configure_logging, run_doctor
+from .degradation import CodexFingerprintProber, FingerprintAssetManager, ModelDialStatusClient
 from .discovery import find_cockpit_cli, find_codex_cli, resolve_codex_home
 from .native_continue import NativeContinuer, validate_thread_uuid
 from .state import AlreadyRunningError, StateStore
@@ -239,6 +240,65 @@ def _cmd_wake(args: argparse.Namespace) -> int:
     return 0 if res.success else 1
 
 
+def _cmd_probe(args: argparse.Namespace) -> int:
+    config = _load_app_config(args.config)
+    logger = configure_logging(None, verbose=bool(args.verbose))
+    codex_cli = find_codex_cli(config.codex_cli_path)
+    if codex_cli is None:
+        raise FileNotFoundError("Could not locate codex.exe; install Codex Desktop or set codex_cli_path")
+
+    state_file = Path(config.state_path) if config.state_path else Path("data/state.json")
+    cache_dir = state_file.parent / "fingerprint"
+    asset_mgr = FingerprintAssetManager(cache_dir, logger=logger)
+    prober = CodexFingerprintProber(
+        codex_cli=codex_cli,
+        asset_manager=asset_mgr,
+        codex_home=resolve_codex_home(config.codex_home),
+        logger=logger,
+    )
+    target_model = str(args.model or config.degradation_target_model or "gpt-6.3-astra").strip()
+    effort = str(args.effort or config.degradation_reasoning_effort or "low").strip().lower()
+
+    bound_id: Optional[str] = None
+    cockpit_cli = find_cockpit_cli(config.cockpit_cli_path)
+    if cockpit_cli is not None and cockpit_cli.exists():
+        try:
+            bound_id = CockpitClient(cockpit_cli).codex_status().bound_account_id
+        except Exception:
+            bound_id = None
+
+    result = prober.probe_current_account(
+        target_model=target_model,
+        reasoning_effort=effort,
+        source="cli_manual",
+    )
+    if bound_id and not args.no_save:
+        try:
+            StateStore(state_file).record_account_health(bound_id, result)
+        except Exception as exc:
+            logger.warning("Failed to persist account health: %s", exc)
+
+    if args.json:
+        print(json.dumps({"account_id": bound_id, "health": result}, ensure_ascii=False, indent=2))
+    else:
+        print(f"=== Codex Degradation Fingerprint Check ({target_model}) ===")
+        print(f"  Account:   {bound_id or '(unknown)'}")
+        print(f"  Verdict:   {result.get('verdict')} (target_rank={result.get('target_rank')})")
+        print(f"  Top-1:     {result.get('predicted_label') or '-'} (margin={result.get('margin')})")
+        print(
+            f"  Probes:    {result.get('probes_used')}/{result.get('probes_sent')} valid | "
+            f"tokens={result.get('output_tokens')} | elapsed={result.get('elapsed_sec')}s"
+        )
+        top = result.get("top_candidates") or []
+        if top:
+            print("  Top-3:")
+            for idx, item in enumerate(top[:3], 1):
+                print(f"    #{idx} {item.get('label')} (score={item.get('score')}, p={item.get('probability')})")
+        if result.get("error"):
+            print(f"  Note:      {result.get('error')}")
+    return 0 if result.get("verdict") in ("match", "near") else (2 if result.get("verdict") == "mismatch" else 1)
+
+
 def _cmd_gui(args: argparse.Namespace) -> int:
     from .gui.app import run_desktop_app
 
@@ -288,6 +348,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_wake.add_argument("--focus", action="store_true", help="Also open codex://threads/<UUID> to focus window")
     p_wake.add_argument("--dry-run", action="store_true", help="Simulate without writing queue or opening URI")
     p_wake.set_defaults(func=_cmd_wake)
+
+    p_probe = sub.add_parser("probe", help="Run local offline degradation fingerprint probe on the current Codex account")
+    _add_common(p_probe)
+    p_probe.add_argument("--model", default=None, help="Target model slug (defaults to config.degradation_target_model)")
+    p_probe.add_argument("--effort", default=None, help="Reasoning effort for probe (default: low)")
+    p_probe.add_argument("--no-save", action="store_true", help="Do not persist result to state.json")
+    p_probe.add_argument("--json", action="store_true", help="Output JSON")
+    p_probe.set_defaults(func=_cmd_probe)
 
     p_gui = sub.add_parser("gui", help="Launch Windows Desktop Application (WebView2 + System Tray)")
     _add_common(p_gui)

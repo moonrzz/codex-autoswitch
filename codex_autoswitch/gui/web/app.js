@@ -16,6 +16,7 @@
     square: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>',
     check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
     refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>',
+    radar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><line x1="12" y1="3" x2="12" y2="12"/><line x1="12" y1="12" x2="18.36" y2="8.36"/></svg>',
     plugOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>',
     inbox: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>',
     toastSuccess: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>',
@@ -199,7 +200,19 @@
       pool_mode: "manual",
       cockpit_sync_interval_sec: 30.0,
       minimize_to_tray: true,
-      ui_theme: initialTheme
+      ui_theme: initialTheme,
+      degradation_enabled: true,
+      degradation_target_model: "gpt-6.3-astra",
+      degradation_reasoning_effort: "low",
+      degradation_cache_ttl_min: 60,
+      degradation_check_after_switch: true,
+      degradation_avoid_degraded: true,
+      degradation_auto_scan_enabled: false,
+      degradation_auto_scan_interval_min: 90,
+      degradation_scan_delay_sec: 12.0,
+      degradation_max_accounts_per_scan: 4,
+      modeldial_status_enabled: true,
+      modeldial_status_interval_min: 10
     };
 
     let demoAccounts = [
@@ -324,6 +337,37 @@
           selected_count: selected.length,
           total_count: accounts.length,
           combined_hourly_percent: combined
+        },
+        modeldial_status: {
+          available: true,
+          product: "codex",
+          fetched_at: Math.floor(Date.now() / 1000),
+          source_url: "https://modeldial.com/status",
+          official_health: "operational",
+          fingerprint_status: "normal",
+          fingerprint_rate: 0.164,
+          fingerprint_full_strength_rate: 0.836,
+          fingerprint_baseline_rate: 0.152,
+          fingerprint_trend: "stable",
+          refreshing: false
+        },
+        degradation: {
+          enabled: true,
+          target_model: demoConfig.degradation_target_model || "gpt-6.3-astra",
+          busy: false,
+          mode: "idle",
+          current_account_id: null,
+          progress_done: 0,
+          progress_total: 0,
+          round_done: 0,
+          round_total: 0,
+          message: "",
+          last_summary: null,
+          next_auto_scan_at: null,
+          asset_ready: true,
+          asset_model_count: 83,
+          target_supported: true,
+          counts: { healthy: 1, near: 0, degraded: 0, unchecked: 3 }
         },
         accounts,
         threads: [
@@ -455,6 +499,23 @@
       },
       async open_logs_folder() {
         return { ok: true, data: { opened: true } };
+      },
+      async refresh_modeldial_status() {
+        return { ok: true, data: buildSnapshot() };
+      },
+      async probe_account(accountId) {
+        demoLogs.push({ ts: Math.floor(Date.now() / 1000), level: "INFO", message: `[演示] 已触发账号 ${accountId || currentId} 指纹检测` });
+        return { ok: true, data: buildSnapshot() };
+      },
+      async scan_pool_degradation() {
+        demoLogs.push({ ts: Math.floor(Date.now() / 1000), level: "INFO", message: "[演示] 已启动号池错峰降智巡检" });
+        return { ok: true, data: buildSnapshot() };
+      },
+      async cancel_degradation_scan() {
+        return { ok: true, data: buildSnapshot() };
+      },
+      async clear_degradation_cache() {
+        return { ok: true, data: buildSnapshot() };
       }
     };
   }
@@ -633,6 +694,7 @@
     renderSidebarStatus(snapshot);
     renderHero(snapshot);
     renderKpis(snapshot);
+    renderModelDialStrip(snapshot);
     renderAccountPool(snapshot);
     renderThreads(snapshot);
     renderSwitchHistory(snapshot);
@@ -893,7 +955,176 @@
     }
   }
 
+  function formatPctRatio(ratio) {
+    if (ratio === null || ratio === undefined || Number.isNaN(Number(ratio))) return "--";
+    return `${(Number(ratio) * 100).toFixed(1)}%`;
+  }
+
+  function renderModelDialStrip(snap) {
+    const strip = document.getElementById("modeldial-strip");
+    if (!strip) return;
+    const cfg = snap.config || {};
+    if (cfg.modeldial_status_enabled === false) {
+      strip.classList.add("hidden");
+      return;
+    }
+    strip.classList.remove("hidden");
+
+    const md = snap.modeldial_status || {};
+    const deg = snap.degradation || {};
+    const dot = document.getElementById("md-dot");
+    const offPill = document.getElementById("md-official-pill");
+    const fpPill = document.getElementById("md-fp-pill");
+    const metricsEl = document.getElementById("md-metrics");
+    const localEl = document.getElementById("md-local-summary");
+    const refreshBtn = document.getElementById("btn-refresh-modeldial");
+
+    if (refreshBtn) {
+      refreshBtn.disabled = Boolean(md.refreshing) || !state.bridgeReady;
+      refreshBtn.classList.toggle("spinning", Boolean(md.refreshing));
+    }
+
+    const offMap = {
+      operational: ["官方正常", "pill-healthy"],
+      degraded_performance: ["官方降级", "pill-warning"],
+      partial_outage: ["部分故障", "pill-critical"],
+      major_outage: ["重大故障", "pill-critical"],
+      unknown: ["官方未知", "pill-neutral"]
+    };
+    const fpMap = {
+      normal: ["群体正常", "pill-healthy"],
+      watch: ["群体关注", "pill-warning"],
+      elevated: ["群体降智偏高", "pill-critical"],
+      insufficient: ["样本积累中", "pill-neutral"],
+      unknown: ["群体未知", "pill-neutral"]
+    };
+    const trendMap = {
+      rising: "上升",
+      stable: "稳定",
+      falling: "回落",
+      insufficient: "样本不足"
+    };
+
+    const offKey = md.official_health || "unknown";
+    const fpKey = md.fingerprint_status || "unknown";
+    const [offText, offCls] = offMap[offKey] || offMap.unknown;
+    const [fpText, fpCls] = fpMap[fpKey] || fpMap.unknown;
+
+    if (offPill) {
+      offPill.textContent = offText;
+      offPill.className = `pill ${offCls}`;
+    }
+    if (fpPill) {
+      fpPill.textContent = fpText;
+      fpPill.className = `pill ${fpCls}`;
+    }
+    if (dot) {
+      let dotCls = "dot-muted";
+      if (offKey === "major_outage" || offKey === "partial_outage" || fpKey === "elevated") {
+        dotCls = "dot-critical";
+      } else if (offKey === "degraded_performance" || fpKey === "watch") {
+        dotCls = "dot-warning";
+      } else if (md.available && offKey === "operational") {
+        dotCls = "dot-healthy";
+      }
+      dot.className = `status-dot ${dotCls}`;
+    }
+
+    if (metricsEl) {
+      if (!md.available) {
+        metricsEl.textContent = md.error || "正在拉取全网态势（零额度消耗）…";
+      } else {
+        const parts = [];
+        if (md.fingerprint_full_strength_rate !== null && md.fingerprint_full_strength_rate !== undefined) {
+          parts.push(`满血率 ${formatPctRatio(md.fingerprint_full_strength_rate)}`);
+        }
+        if (md.fingerprint_rate !== null && md.fingerprint_rate !== undefined) {
+          const base = md.fingerprint_baseline_rate !== null && md.fingerprint_baseline_rate !== undefined
+            ? ` / 基线 ${formatPctRatio(md.fingerprint_baseline_rate)}`
+            : "";
+          parts.push(`低档 ${formatPctRatio(md.fingerprint_rate)}${base}`);
+        }
+        if (md.fingerprint_trend && trendMap[md.fingerprint_trend]) {
+          parts.push(`趋势${trendMap[md.fingerprint_trend]}`);
+        }
+        if (md.fetched_at) {
+          parts.push(`更新于 ${formatRelativePast(md.fetched_at)}`);
+        }
+        metricsEl.textContent = parts.join(" · ") || "已连接 ModelDial Live Status";
+      }
+    }
+
+    if (localEl) {
+      const counts = deg.counts || {};
+      const modelShort = String(deg.target_model || "gpt-6.3-astra").replace(/^gpt-/i, "");
+      const h = counts.healthy || 0;
+      const n = counts.near || 0;
+      const d = counts.degraded || 0;
+      const u = counts.unchecked || 0;
+      localEl.innerHTML = `本机 ${escapeHtml(modelShort)}：<span style="color:var(--healthy);font-weight:600">满血 ${h}</span>${n ? ` · <span style="color:var(--warning);font-weight:600">相近 ${n}</span>` : ""}${d ? ` · <span style="color:var(--critical);font-weight:700">疑似降智 ${d}</span>` : ""} · 待测 ${u}`;
+    }
+  }
+
+  function renderDegradationProgress(snap) {
+    const deg = snap.degradation || {};
+    const busy = Boolean(deg.busy);
+
+    const probeCurBtn = document.getElementById("btn-probe-current");
+    if (probeCurBtn) {
+      probeCurBtn.disabled = busy || !snap.cockpit_connected || !snap.codex_cli_found || !state.bridgeReady || !snap.current_account_id;
+    }
+    const scanPoolBtn = document.getElementById("btn-scan-pool");
+    const scanPoolLabel = document.getElementById("btn-scan-pool-label");
+    if (scanPoolBtn && scanPoolLabel) {
+      if (busy) {
+        scanPoolBtn.className = "btn btn-danger";
+        scanPoolLabel.textContent = "停止巡检";
+        scanPoolBtn.disabled = !state.bridgeReady;
+      } else {
+        scanPoolBtn.className = "btn btn-secondary";
+        scanPoolLabel.textContent = "巡检降智";
+        scanPoolBtn.disabled = !snap.cockpit_connected || !snap.codex_cli_found || !state.bridgeReady;
+      }
+    }
+
+    const bar = document.getElementById("degradation-progress-bar");
+    const spinner = document.getElementById("deg-bar-spinner");
+    const textEl = document.getElementById("deg-bar-text");
+    const nextEl = document.getElementById("deg-bar-next");
+    const cancelBtn = document.getElementById("btn-cancel-scan");
+    if (!bar || !textEl) return;
+
+    const hasNext = Boolean(deg.next_auto_scan_at);
+    const hasSummary = Boolean(deg.last_summary);
+
+    if (!busy && !hasNext && !hasSummary) {
+      bar.classList.add("hidden");
+      return;
+    }
+
+    bar.classList.remove("hidden");
+    bar.classList.toggle("is-idle-info", !busy);
+    if (spinner) spinner.classList.toggle("hidden", !busy);
+    if (cancelBtn) cancelBtn.classList.toggle("hidden", !busy);
+
+    if (busy) {
+      textEl.textContent = deg.message || `正在执行指纹检测 (${deg.progress_done || 0}/${deg.progress_total || 1})…`;
+      if (nextEl) nextEl.textContent = `目标对照：${deg.target_model || "gpt-6.3-astra"}`;
+    } else {
+      textEl.textContent = hasSummary ? `上次指纹巡检：${deg.last_summary}` : "空闲定时降智巡检已开启";
+      if (nextEl) {
+        if (hasNext) {
+          const cd = formatCountdown(deg.next_auto_scan_at);
+          nextEl.textContent = cd ? `下次空闲巡检：${cd}后 (${formatClock(deg.next_auto_scan_at)})` : "等待空闲巡检窗口";
+        } else {
+          nextEl.textContent = "";
+        }
+      }
+    }
+  }
+
   function renderAccountPool(snap) {
+    renderDegradationProgress(snap);
     const pool = snap.pool || {};
     const config = snap.config || {};
     const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
@@ -1010,9 +1241,40 @@
       badges.push(`<span class="pill pill-healthy tabular">+${credits} 重置额</span>`);
     }
 
+    const deg = (state.snapshot && state.snapshot.degradation) || {};
+    const isProbingThis = Boolean(deg.busy && deg.current_account_id === id);
+    const h = acc.health || {};
+    const isDegradedFresh = Boolean(h.is_degraded);
+    const verdict = h.verdict || "unchecked";
+
+    if (isProbingThis) {
+      badges.push('<span class="pill pill-accent"><span class="spinner-xs"></span> 指纹检测中…</span>');
+    } else if (verdict === "match") {
+      const staleNote = h.is_fresh ? "" : " (过期)";
+      const modelShort = String(h.target_model || "6.3-astra").replace(/^gpt-/i, "");
+      badges.push(
+        `<button type="button" class="pill pill-healthy health-pill-btn ${h.is_fresh ? "" : "is-stale"}" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="点击查看指纹详情（检测于 ${escapeHtml(formatRelativePast(h.checked_at))}）">满血 ${escapeHtml(modelShort)}${staleNote}</button>`
+      );
+    } else if (verdict === "near") {
+      const rankTxt = h.target_rank ? `#${h.target_rank}` : "Top3";
+      badges.push(
+        `<button type="button" class="pill pill-warning health-pill-btn ${h.is_fresh ? "" : "is-stale"}" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="目标模型位列 ${rankTxt}，点击查看详情">相近 (${rankTxt})${h.is_fresh ? "" : " 过期"}</button>`
+      );
+    } else if (verdict === "mismatch") {
+      const hit = h.predicted_label || h.predicted_model || "其他模型";
+      badges.push(
+        `<button type="button" class="pill pill-critical health-pill-btn ${h.is_fresh ? "" : "is-stale"}" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="未命中目标模型前 3，选号时将自动降权避让；点击查看指纹详情">疑似降智 · ${escapeHtml(hit)}${h.is_fresh ? "" : " (过期)"}</button>`
+      );
+    } else if (verdict === "not_model" || verdict === "insufficient" || verdict === "error") {
+      badges.push(
+        `<button type="button" class="pill pill-neutral health-pill-btn" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="${escapeHtml(h.error || "检测未得出结论，点击查看详情")}">指纹异常</button>`
+      );
+    }
+
     const rowClasses = ["account-row"];
     if (isCurrent) rowClasses.push("is-current");
     if (!inPool) rowClasses.push("not-in-pool");
+    if (isDegradedFresh) rowClasses.push("is-degraded");
 
     return `
       <div class="${rowClasses.join(" ")}" data-account-id="${escapeHtml(id)}">
@@ -1055,6 +1317,14 @@
         </div>
 
         <div class="account-actions">
+          <button
+            type="button"
+            class="icon-btn ${isProbingThis ? "spinning" : ""}"
+            data-action="probe-account"
+            data-account-id="${escapeHtml(id)}"
+            title="${isCurrent ? "无痕指纹检测当前账号是否降智（零中断）" : "在 Codex 空闲时静默切测此账号是否降智（测完自动切回原号）"}"
+            ${Boolean(deg.busy) ? "disabled" : ""}
+          >${ICONS.radar}</button>
           <button
             type="button"
             class="icon-btn ${isRefreshing ? "spinning" : ""}"
@@ -1268,7 +1538,11 @@
     "min_candidate_weekly_percent",
     "refresh_top_candidates",
     "cockpit_sync_interval_sec",
-    "poll_interval_sec"
+    "poll_interval_sec",
+    "degradation_cache_ttl_min",
+    "degradation_scan_delay_sec",
+    "degradation_auto_scan_interval_min",
+    "degradation_max_accounts_per_scan"
   ];
 
   const SETTINGS_BOOL_FIELDS = [
@@ -1276,7 +1550,11 @@
     "launch_desktop_on_switch",
     "minimize_to_tray",
     "focus_thread_window",
-    "continue_all_interrupted_threads"
+    "continue_all_interrupted_threads",
+    "degradation_avoid_degraded",
+    "degradation_check_after_switch",
+    "degradation_auto_scan_enabled",
+    "modeldial_status_enabled"
   ];
 
   function populateSettingsForm(cfg) {
@@ -1292,6 +1570,12 @@
 
     const promptInput = form.elements.namedItem("continue_prompt");
     if (promptInput) promptInput.value = cfg.continue_prompt ?? "继续";
+
+    const degModelInput = form.elements.namedItem("degradation_target_model");
+    if (degModelInput) degModelInput.value = cfg.degradation_target_model ?? "gpt-6.3-astra";
+
+    const degEffortInput = form.elements.namedItem("degradation_reasoning_effort");
+    if (degEffortInput) degEffortInput.value = cfg.degradation_reasoning_effort ?? "low";
 
     const proactiveInput = form.elements.namedItem("proactive_switch_only_percent");
     if (proactiveInput) {
@@ -1349,6 +1633,16 @@
     const promptInput = form.elements.namedItem("continue_prompt");
     if (promptInput) {
       payload.continue_prompt = promptInput.value.trim() || "继续";
+    }
+
+    const degModelInput = form.elements.namedItem("degradation_target_model");
+    if (degModelInput) {
+      payload.degradation_target_model = degModelInput.value.trim() || "gpt-6.3-astra";
+    }
+
+    const degEffortInput = form.elements.namedItem("degradation_reasoning_effort");
+    if (degEffortInput) {
+      payload.degradation_reasoning_effort = degEffortInput.value || "low";
     }
 
     const proactiveInput = form.elements.namedItem("proactive_switch_only_percent");
@@ -1544,6 +1838,9 @@
     const threads = (state.snapshot && Array.isArray(state.snapshot.threads)) ? state.snapshot.threads : [];
     const latestThread = threads[0] || null;
     const targetLabel = getAccountDisplay(target);
+    const degradedWarnHtml = target.health && target.health.is_degraded
+      ? `<div class="inline-alert alert-amber" style="margin:0;color:var(--critical);background:var(--critical-soft);border-color:var(--critical-border)"><span>注意：此账号近期指纹检测疑似降智（命中 ${escapeHtml(target.health.predicted_label || "其他模型")}，未命中 ${escapeHtml(target.health.target_model || "gpt-6.3-astra")}）。</span></div>`
+      : "";
 
     const threadHint = latestThread
       ? `将对最近会话「${escapeHtml(basenamePath(latestThread.cwd))}」(${escapeHtml(shortUuid(latestThread.thread_id))}) 写入原生队列并唤醒`
@@ -1554,6 +1851,7 @@
       confirmText: "执行切换",
       confirmClass: "btn-primary",
       bodyHtml: `
+        ${degradedWarnHtml}
         <div class="modal-summary">
           <div>目标账号：<strong>${escapeHtml(targetLabel)}</strong> ${target.plan ? `<span class="pill pill-neutral">${escapeHtml(target.plan)}</span>` : ""}</div>
           <div class="tabular" style="font-size:12px;color:var(--text-secondary)">
@@ -1658,6 +1956,149 @@
     });
   }
 
+  async function handleRefreshModelDial() {
+    const res = await callApi("refresh_modeldial_status", true);
+    if (res.ok) {
+      const snap = extractSnapshotFromResponse(res.data);
+      if (snap) applySnapshot(snap);
+      showToast("已更新 ModelDial 全网 Codex 实况", "success", 2200);
+    } else {
+      showToast(res.error || "刷新 ModelDial 状态失败", "warning");
+    }
+  }
+
+  async function handleProbeAccount(accountId) {
+    const res = await callApi("probe_account", accountId || null, true);
+    if (res.ok) {
+      const snap = extractSnapshotFromResponse(res.data);
+      if (snap) applySnapshot(snap);
+      showToast(`已启动 ${accountId ? resolveAccountLabel(accountId) : "当前账号"} 本地指纹检测`, "info", 2800);
+    } else {
+      showToast(res.error || "无法启动降智检测", "warning", 4200);
+    }
+  }
+
+  async function handleCancelDegradationScan() {
+    const res = await callApi("cancel_degradation_scan");
+    if (res.ok) {
+      const snap = extractSnapshotFromResponse(res.data);
+      if (snap) applySnapshot(snap);
+      showToast("正在停止巡检并恢复原绑定账号…", "info", 2800);
+    } else {
+      showToast(res.error || "停止巡检失败", "error");
+    }
+  }
+
+  function openPoolScanModal() {
+    const cfg = (state.snapshot && state.snapshot.config) || {};
+    const defaultCap = Number(cfg.degradation_max_accounts_per_scan ?? 4);
+    const targetModel = cfg.degradation_target_model || "gpt-6.3-astra";
+    const delaySec = Number(cfg.degradation_scan_delay_sec ?? 12);
+
+    openModal({
+      title: "巡检池内账号降智状态",
+      confirmText: "开始错峰巡检",
+      confirmClass: "btn-primary",
+      bodyHtml: `
+        <div class="modal-summary">
+          <div>对照模型：<strong class="mono">${escapeHtml(targetModel)}</strong> · 本地离线 MIT 指纹核</div>
+          <div style="font-size:12px;color:var(--text-secondary)">
+            优先检测当前号（零中断）；切测其他号时仅在 Codex 空闲下静默执行（不重启桌面端），每号间隔 ${escapeHtml(delaySec)}~${escapeHtml(delaySec + 8)}s，测完自动切回原号。
+          </div>
+        </div>
+        <label class="modal-check">
+          <input type="checkbox" id="modal-scan-only-expired" checked />
+          <span>
+            <span class="modal-check-title">仅巡检缓存已过期或待测账号（推荐）</span>
+            <span class="modal-check-desc">跳过有效期内已有结论的账号，节省额度并降低风控风险</span>
+          </span>
+        </label>
+        <label class="field">
+          <span class="field-label">本次最多巡检账号数（0 = 全部）</span>
+          <input type="number" id="modal-scan-max" class="input tabular" min="0" max="50" value="${escapeHtml(defaultCap)}" />
+          <span class="field-hint">手里账号较多时建议分批巡检（如每次 4~6 个），随时可点“停止巡检”</span>
+        </label>
+      `,
+      onConfirm: async (bodyEl) => {
+        const onlyExpired = Boolean(bodyEl.querySelector("#modal-scan-only-expired")?.checked);
+        const rawMax = Number(bodyEl.querySelector("#modal-scan-max")?.value ?? defaultCap);
+        const maxAccounts = Number.isFinite(rawMax) ? Math.max(0, Math.min(50, Math.round(rawMax))) : defaultCap;
+        const res = await callApi("scan_pool_degradation", onlyExpired, maxAccounts);
+        if (res.ok) {
+          const snap = extractSnapshotFromResponse(res.data);
+          if (snap) applySnapshot(snap);
+          showToast("已启动号池错峰降智巡检", "success", 2800);
+          return true;
+        }
+        showToast(res.error || "无法启动池内巡检", "warning", 4200);
+        return false;
+      }
+    });
+  }
+
+  function openHealthDetailModal(accountId) {
+    const accounts = (state.snapshot && Array.isArray(state.snapshot.accounts)) ? state.snapshot.accounts : [];
+    const acc = accounts.find((a) => a && a.id === accountId);
+    if (!acc) return;
+    const h = acc.health || {};
+    const label = getAccountDisplay(acc);
+    const verdictLabels = {
+      match: ["满血命中", "pill-healthy"],
+      near: ["相近 (Top 3)", "pill-warning"],
+      mismatch: ["疑似降智（未进前 3）", "pill-critical"],
+      not_model: ["序列不像模型直出", "pill-warning"],
+      insufficient: ["有效数字不足", "pill-neutral"],
+      error: ["检测失败", "pill-critical"],
+      unchecked: ["尚未检测", "pill-neutral"]
+    };
+    const [vText, vCls] = verdictLabels[h.verdict || "unchecked"] || verdictLabels.unchecked;
+    const targetCanon = String(h.target_model || "gpt-6.3-astra").toLowerCase();
+    const topCands = Array.isArray(h.top_candidates) ? h.top_candidates : [];
+    const candsHtml = topCands.length
+      ? `<div class="health-detail-list">${topCands.map((c, idx) => {
+          const isTarget = String(c.model || "").toLowerCase() === targetCanon;
+          const probTxt = c.probability !== null && c.probability !== undefined ? ` · P=${(c.probability * 100).toFixed(1)}%` : "";
+          return `
+            <div class="health-cand-row ${isTarget ? "is-target" : ""}">
+              <span class="mono"><strong>#${idx + 1}</strong> ${escapeHtml(c.label || c.model)}</span>
+              <span class="tabular" style="color:var(--text-secondary)">score ${c.score ?? "--"}${probTxt}</span>
+            </div>
+          `;
+        }).join("")}</div>`
+      : `<div style="font-size:12px;color:var(--text-muted)">暂无候选排名详情</div>`;
+
+    openModal({
+      title: `指纹检测详情 · ${label}`,
+      confirmText: "立即重新检测",
+      confirmClass: "btn-primary",
+      cancelText: "关闭",
+      bodyHtml: `
+        <div class="modal-summary">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span>结论：<span class="pill ${vCls}">${escapeHtml(vText)}</span></span>
+            <span class="tabular" style="font-size:11.5px;color:var(--text-muted)">${h.checked_at ? `检测于 ${escapeHtml(formatMonthDayTime(h.checked_at))}` : "未检测"}</span>
+          </div>
+          <div class="tabular" style="font-size:12px;color:var(--text-secondary)">
+            目标模型：<strong class="mono">${escapeHtml(h.target_model || "gpt-6.3-astra")}</strong>${h.target_rank ? ` (排名 #${h.target_rank})` : ""} · 探针 ${h.probes_used || 0}/${h.probes_sent || 0} 轮 · 输出 ${h.output_tokens || 0} tok · ${h.elapsed_sec ?? "--"}s
+          </div>
+          ${h.margin !== null && h.margin !== undefined ? `<div class="tabular" style="font-size:11.5px;color:var(--text-muted)">Top1-Top2 分差：${escapeHtml(h.margin)}${h.supplemental_top1 ? ` · ModelTrace 辅检：${escapeHtml(h.supplemental_top1)}` : ""}</div>` : ""}
+          ${h.error ? `<div style="font-size:12px;color:var(--critical)">说明：${escapeHtml(h.error)}</div>` : ""}
+        </div>
+        <div>
+          <div style="font-size:12px;font-weight:600;margin-bottom:6px;color:var(--text-primary)">参考库 Top-3 行为指纹匹配</div>
+          ${candsHtml}
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.5">
+          说明：基于 MIT 开源随机数字行为指纹核在本地离线计算，反映输出统计分布相似性（非官方降级声明）。
+        </div>
+      `,
+      onConfirm: async () => {
+        await handleProbeAccount(accountId);
+        return true;
+      }
+    });
+  }
+
   async function handleSaveSettings() {
     const payload = collectSettingsPayload();
     const saveBtn = document.getElementById("btn-settings-save");
@@ -1751,10 +2192,31 @@
     const watcherBtn = document.getElementById("watcher-toggle-btn");
     if (watcherBtn) watcherBtn.addEventListener("click", handleWatcherToggle);
 
-    // Sync & Refresh buttons
+    // Sync & Refresh & Degradation buttons
     document.getElementById("btn-sync-now")?.addEventListener("click", handleSyncNow);
     document.getElementById("btn-refresh-pool")?.addEventListener("click", handleRefreshPoolQuotas);
     document.getElementById("btn-refresh-threads")?.addEventListener("click", handleSyncNow);
+    document.getElementById("btn-refresh-modeldial")?.addEventListener("click", handleRefreshModelDial);
+    document.getElementById("btn-probe-current")?.addEventListener("click", () => handleProbeAccount(null));
+    document.getElementById("btn-scan-pool")?.addEventListener("click", () => {
+      const busy = Boolean(state.snapshot && state.snapshot.degradation && state.snapshot.degradation.busy);
+      if (busy) {
+        handleCancelDegradationScan();
+      } else {
+        openPoolScanModal();
+      }
+    });
+    document.getElementById("btn-cancel-scan")?.addEventListener("click", handleCancelDegradationScan);
+    document.getElementById("btn-clear-health-cache")?.addEventListener("click", async () => {
+      const res = await callApi("clear_degradation_cache", null);
+      if (res.ok) {
+        const snap = extractSnapshotFromResponse(res.data);
+        if (snap) applySnapshot(snap);
+        showToast("已清空全部账号的指纹检测缓存", "info", 2400);
+      } else {
+        showToast(res.error || "清空缓存失败", "error");
+      }
+    });
 
     // Pool batch controls
     document.getElementById("btn-pool-all")?.addEventListener("click", () => {
@@ -1808,6 +2270,10 @@
         const action = btn.dataset.action;
         if (action === "refresh-account") {
           handleRefreshAccount(btn.dataset.accountId);
+        } else if (action === "probe-account") {
+          handleProbeAccount(btn.dataset.accountId);
+        } else if (action === "inspect-health") {
+          openHealthDetailModal(btn.dataset.accountId);
         } else if (action === "switch-account") {
           openSwitchAccountModal(btn.dataset.accountId);
         } else if (action === "retry-sync") {

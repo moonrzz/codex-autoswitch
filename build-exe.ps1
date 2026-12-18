@@ -34,6 +34,7 @@ function Resolve-Python {
 $PythonExe = Resolve-Python
 $IconPath = Join-Path $ScriptDir "assets\app_icon.ico"
 $WebDir = Join-Path $ScriptDir "codex_autoswitch\gui\web"
+$PkgAssetsDir = Join-Path $ScriptDir "codex_autoswitch\assets"
 $AssetsDir = Join-Path $ScriptDir "assets"
 
 if (-not (Test-Path $IconPath)) {
@@ -56,6 +57,7 @@ $pyiArgs = @(
     "--name", "CodexAutoSwitch",
     "--icon", $IconPath,
     "--add-data", ("{0};codex_autoswitch/gui/web" -f $WebDir),
+    "--add-data", ("{0};codex_autoswitch/assets" -f $PkgAssetsDir),
     "--add-data", ("{0};assets" -f $AssetsDir),
     "--collect-all", "webview",
     "--collect-all", "clr_loader",

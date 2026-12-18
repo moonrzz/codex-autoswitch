@@ -211,6 +211,29 @@
           </article>
         </div>
 
+        <!-- ModelDial Global Live Status & Local Health Strip -->
+        <section id="modeldial-strip" class="card modeldial-strip" aria-label="ModelDial 全网降智实况">
+          <div class="modeldial-strip-left">
+            <span id="md-dot" class="status-dot dot-muted"></span>
+            <span class="md-title">ModelDial 全网 Codex 实况</span>
+            <span id="md-official-pill" class="pill pill-neutral">官方检测中</span>
+            <span id="md-fp-pill" class="pill pill-neutral">群体指纹检测中</span>
+            <span id="md-metrics" class="md-metrics tabular">等待拉取（零额度）</span>
+          </div>
+          <div class="modeldial-strip-right">
+            <span id="md-local-summary" class="md-local-summary tabular">本机 6.3-astra：待测</span>
+            <button id="btn-refresh-modeldial" class="icon-btn icon-btn-sm" type="button" title="刷新 ModelDial 全网状态（60s 冷却）">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                <path d="M16 16h5v5" />
+              </svg>
+            </button>
+            <a class="md-source-link" href="https://modeldial.com/status" target="_blank" rel="noopener noreferrer" title="在浏览器打开 ModelDial Live Status">modeldial.com/status ↗</a>
+          </div>
+        </section>
+
         <!-- Cockpit Account Pool Panel -->
         <section class="card pool-panel" aria-label="Cockpit Tools 账号池">
           <div class="panel-header">
@@ -239,6 +262,28 @@
                 <span>立即同步</span>
               </button>
 
+              <button id="btn-probe-current" class="btn btn-secondary" type="button" title="零中断检测当前激活账号是否降智（本地离线 MIT 指纹打分）">
+                <span class="btn-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9" />
+                    <circle cx="12" cy="12" r="4" />
+                    <line x1="12" y1="3" x2="12" y2="12" />
+                    <line x1="12" y1="12" x2="18.36" y2="8.36" />
+                  </svg>
+                </span>
+                <span>测当前号</span>
+              </button>
+
+              <button id="btn-scan-pool" class="btn btn-secondary" type="button" title="在 Codex 空闲时错峰巡检池内账号是否降智（测完自动切回原号）">
+                <span class="btn-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    <path d="m9 12 2 2 4-4" />
+                  </svg>
+                </span>
+                <span id="btn-scan-pool-label">巡检降智</span>
+              </button>
+
               <button id="btn-refresh-pool" class="btn btn-secondary" type="button" title="仅对已入池账号按需发起一次实时额度刷新（内置 60s 全局冷却防风控）">
                 <span class="btn-icon" aria-hidden="true">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
@@ -263,6 +308,17 @@
               <input type="checkbox" id="toggle-auto-include" />
               <span class="switch-track" aria-hidden="true"></span>
             </label>
+          </div>
+
+          <div id="degradation-progress-bar" class="degradation-bar hidden" role="status">
+            <div class="degradation-bar-left">
+              <span id="deg-bar-spinner" class="spinner-xs"></span>
+              <span id="deg-bar-text" class="tabular">准备检测…</span>
+            </div>
+            <div class="degradation-bar-right">
+              <span id="deg-bar-next" class="deg-bar-meta tabular"></span>
+              <button id="btn-cancel-scan" class="btn btn-danger btn-sm hidden" type="button">停止巡检</button>
+            </div>
           </div>
 
           <div id="pool-empty-warning" class="inline-alert alert-amber hidden">
@@ -523,6 +579,106 @@
                   <span class="switch-desc">并行运行多个对话时，切号后为所有限额或被重启中断的对话自动发送继续</span>
                 </div>
                 <input type="checkbox" name="continue_all_interrupted_threads" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Group 3: Local Degradation Fingerprint Detection -->
+          <div class="card settings-card settings-card-wide">
+            <div class="settings-card-head settings-card-head-row">
+              <div>
+                <h2>降智指纹检测与全网监控（本地离线打分）</h2>
+                <p>通过官方 codex.exe --ephemeral 无痕探针 + 本地 MIT 开源模型指纹核检测账号是否被静默降档，零第三方转发</p>
+              </div>
+              <button id="btn-clear-health-cache" class="btn btn-ghost btn-sm" type="button">清空指纹缓存</button>
+            </div>
+
+            <div class="field-grid field-grid-3">
+              <label class="field">
+                <span class="field-label">目标对照模型</span>
+                <input type="text" name="degradation_target_model" list="degradation-model-list" class="input mono" placeholder="gpt-6.3-astra" />
+                <datalist id="degradation-model-list">
+                  <option value="gpt-6.3-astra"></option>
+                  <option value="gpt-6.2-astra"></option>
+                  <option value="gpt-6.2-sol"></option>
+                  <option value="gpt-6-astra"></option>
+                  <option value="gpt-6-sol"></option>
+                  <option value="gpt-6-luna"></option>
+                </datalist>
+                <span class="field-hint">默认对照你主用的 gpt-6.3-astra（已内置 108 条参考指纹）</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">探针思考档位</span>
+                <select name="degradation_reasoning_effort" class="input">
+                  <option value="low">low（推荐 · 省额快速）</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="default">default</option>
+                </select>
+                <span class="field-hint">仅作用于无痕指纹探针，不影响正常对话</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">结果缓存有效期 (分钟)</span>
+                <input type="number" step="5" min="5" max="1440" name="degradation_cache_ttl_min" class="input tabular" />
+                <span class="field-hint">有效期内不重复消耗额度重测，切号避让基于有效结果</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">多号巡检基础间隔 (秒)</span>
+                <input type="number" step="1" min="3" max="120" name="degradation_scan_delay_sec" class="input tabular" />
+                <span class="field-hint">逐号巡检时自动叠加 0~8 秒随机抖动防风控</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">定时巡检周期 (分钟)</span>
+                <input type="number" step="10" min="30" max="720" name="degradation_auto_scan_interval_min" class="input tabular" />
+                <span class="field-hint">开启空闲定时低频巡检后的基础间隔（附加随机抖动）</span>
+              </label>
+
+              <label class="field">
+                <span class="field-label">单轮最多巡检账号数</span>
+                <input type="number" step="1" min="0" max="50" name="degradation_max_accounts_per_scan" class="input tabular" />
+                <span class="field-hint">多账号推荐每次错峰测 3~6 个（0 表示测完全部过期号）</span>
+              </label>
+            </div>
+
+            <div class="switch-list switch-list-2col">
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">切号时自动避开 / 降权疑似降智账号</span>
+                  <span class="switch-desc">自动选号时优先选择满血 / 正常候选号，疑似降智号自动排到末尾</span>
+                </div>
+                <input type="checkbox" name="degradation_avoid_degraded" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">切号后自动首检新账号</span>
+                  <span class="switch-desc">切到新账号后若无有效指纹缓存，自动无痕跑一次 6.3-astra 体检</span>
+                </div>
+                <input type="checkbox" name="degradation_check_after_switch" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">开启空闲定时低频巡检</span>
+                  <span class="switch-desc">仅在 Codex 无运行中任务时按周期错峰巡检过期账号，工作时自动延后</span>
+                </div>
+                <input type="checkbox" name="degradation_auto_scan_enabled" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">展示 ModelDial 全网 Codex 实况条</span>
+                  <span class="switch-desc">每 10 分钟只读缓存拉取官方故障与全网群体降智率（零额度消耗）</span>
+                </div>
+                <input type="checkbox" name="modeldial_status_enabled" />
                 <span class="switch-track" aria-hidden="true"></span>
               </label>
             </div>
