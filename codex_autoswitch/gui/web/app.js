@@ -35,6 +35,7 @@
     logs: [],
     logPath: "",
     theme: "dark",
+    mdChartRange: "24h",
     settingsDirty: false,
     pendingAccountRefresh: new Set(),
     poolRefreshing: false,
@@ -362,6 +363,35 @@
           fingerprint_full_strength_rate: 0.836,
           fingerprint_baseline_rate: 0.152,
           fingerprint_trend: "stable",
+          fingerprint_hourly_24h: Array.from({ length: 24 }, (_, idx) => {
+            const ts = Math.floor(Date.now() / 1000) - (23 - idx) * 3600;
+            const full = Number((0.84 + Math.sin(idx * 0.45) * 0.06).toFixed(4));
+            return {
+              ts,
+              rate: Number((1 - full).toFixed(4)),
+              full_strength: full,
+              baseline_rate: 0.16,
+              baseline_full_strength: 0.84,
+              status: full < 0.79 ? "watch" : "normal",
+              has_enough_samples: true,
+              is_live: idx === 23
+            };
+          }),
+          fingerprint_daily_30d: Array.from({ length: 14 }, (_, idx) => {
+            const ts = Math.floor(Date.now() / 1000) - (13 - idx) * 86400;
+            const d = new Date(ts * 1000);
+            const full = Number((0.83 + Math.cos(idx * 0.5) * 0.05).toFixed(4));
+            return {
+              ts,
+              day_utc: `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`,
+              rate: Number((1 - full).toFixed(4)),
+              full_strength: full,
+              baseline_rate: 0.16,
+              baseline_full_strength: 0.84,
+              status: "normal",
+              has_enough_samples: true
+            };
+          }),
           refreshing: false
         },
         degradation: {
@@ -1098,6 +1128,249 @@
       const d = counts.degraded || 0;
       const u = counts.unchecked || 0;
       localEl.innerHTML = `本机 ${escapeHtml(modelShort)}：<span style="color:var(--healthy);font-weight:600">满血 ${h}</span>${n ? ` · <span style="color:var(--warning);font-weight:600">相近 ${n}</span>` : ""}${d ? ` · <span style="color:var(--critical);font-weight:700">疑似降智 ${d}</span>` : ""} · 待测 ${u}`;
+    }
+
+    renderModelDialChart(md);
+  }
+
+  function buildMonotonePath(points) {
+    if (!points.length) return "";
+    if (points.length === 1) return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
+    const n = points.length;
+    const slopes = [];
+    for (let i = 0; i < n - 1; i++) {
+      const dx = Math.max(0.001, points[i + 1].x - points[i].x);
+      slopes.push((points[i + 1].y - points[i].y) / dx);
+    }
+    const tangents = new Array(n).fill(0);
+    tangents[0] = slopes[0];
+    tangents[n - 1] = slopes[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      if (slopes[i - 1] * slopes[i] <= 0) {
+        tangents[i] = 0;
+      } else {
+        tangents[i] = (slopes[i - 1] + slopes[i]) / 2;
+      }
+    }
+    let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
+    for (let i = 0; i < n - 1; i++) {
+      const dx = (points[i + 1].x - points[i].x) / 3;
+      const c1x = points[i].x + dx;
+      const c1y = points[i].y + tangents[i] * dx;
+      const c2x = points[i + 1].x - dx;
+      const c2y = points[i + 1].y - tangents[i + 1] * dx;
+      d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${points[i + 1].x.toFixed(1)} ${points[i + 1].y.toFixed(1)}`;
+    }
+    return d;
+  }
+
+  function renderModelDialChart(md) {
+    const canvas = document.getElementById("md-chart-canvas");
+    const tooltip = document.getElementById("md-chart-tooltip");
+    const caption = document.getElementById("md-chart-caption");
+    if (!canvas) return;
+
+    const range = state.mdChartRange === "30d" ? "30d" : "24h";
+    document.querySelectorAll("[data-md-range]").forEach((btn) => {
+      const active = btn.dataset.mdRange === range;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+
+    const rawSeries = range === "30d"
+      ? (Array.isArray(md.fingerprint_daily_30d) ? md.fingerprint_daily_30d : [])
+      : (Array.isArray(md.fingerprint_hourly_24h) ? md.fingerprint_hourly_24h : []);
+
+    const validSeries = rawSeries.filter(
+      (p) => p && p.full_strength !== null && p.full_strength !== undefined && Number.isFinite(Number(p.full_strength))
+    );
+
+    if (validSeries.length < 2) {
+      canvas.innerHTML = `<div class="md-chart-empty">${md.available ? "当前周期暂无足够曲线样本" : "正在拉取 ModelDial 全网满血率曲线…"}</div>`;
+      if (tooltip) tooltip.classList.add("hidden");
+      return;
+    }
+
+    const W = 820;
+    const H = 118;
+    const padL = 36;
+    const padR = 12;
+    const padT = 10;
+    const padB = 22;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const pctValues = [];
+    validSeries.forEach((p) => {
+      pctValues.push(Number(p.full_strength) * 100);
+      if (p.baseline_full_strength !== null && p.baseline_full_strength !== undefined) {
+        pctValues.push(Number(p.baseline_full_strength) * 100);
+      }
+    });
+    const minPct = Math.min(...pctValues);
+    const yMin = Math.max(0, Math.min(50, Math.floor((minPct - 8) / 10) * 10));
+    const yMax = 100;
+    const ySpan = Math.max(10, yMax - yMin);
+
+    const xFor = (idx) => padL + (validSeries.length === 1 ? plotW / 2 : (idx / (validSeries.length - 1)) * plotW);
+    const yFor = (pct) => {
+      const clamped = Math.max(yMin, Math.min(yMax, pct));
+      return padT + plotH * (1 - (clamped - yMin) / ySpan);
+    };
+
+    const mainPoints = validSeries.map((p, idx) => ({
+      idx,
+      x: xFor(idx),
+      y: yFor(Number(p.full_strength) * 100),
+      pct: Number(p.full_strength) * 100,
+      basePct: p.baseline_full_strength !== null && p.baseline_full_strength !== undefined
+        ? Number(p.baseline_full_strength) * 100
+        : null,
+      raw: p
+    }));
+
+    const basePoints = mainPoints
+      .filter((pt) => pt.basePct !== null)
+      .map((pt) => ({ x: pt.x, y: yFor(pt.basePct) }));
+
+    const mainPath = buildMonotonePath(mainPoints);
+    const basePath = basePoints.length >= 2 ? buildMonotonePath(basePoints) : "";
+    const areaPath = `${mainPath} L ${mainPoints[mainPoints.length - 1].x.toFixed(1)} ${(padT + plotH).toFixed(1)} L ${mainPoints[0].x.toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
+
+    const fpStatus = md.fingerprint_status || "normal";
+    const toneClass = fpStatus === "elevated" ? "tone-critical" : (fpStatus === "watch" ? "tone-warning" : "");
+    const strokeColor = fpStatus === "elevated" ? "var(--critical)" : (fpStatus === "watch" ? "var(--warning)" : "var(--healthy)");
+
+    // Y gridlines (3 evenly spaced ticks)
+    const yTicks = [yMin, Math.round((yMin + yMax) / 2), yMax];
+    const gridSvg = yTicks.map((val) => {
+      const y = yFor(val);
+      return `
+        <line class="md-chart-grid" x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" />
+        <text class="md-chart-axis-text" x="${padL - 6}" y="${(y + 3.5).toFixed(1)}" text-anchor="end">${val}%</text>
+      `;
+    }).join("");
+
+    // X time ticks (5 evenly spaced labels)
+    const formatTick = (pt) => {
+      if (range === "30d") {
+        if (pt.raw.day_utc) return String(pt.raw.day_utc).slice(5).replace("-", "/");
+        const d = new Date(toEpochMs(pt.raw.ts));
+        return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`;
+      }
+      if (pt.raw.is_live) return "实时";
+      return formatClock(pt.raw.ts);
+    };
+    const tickCount = Math.min(6, validSeries.length);
+    const tickIndices = new Set();
+    for (let i = 0; i < tickCount; i++) {
+      tickIndices.add(Math.round((i / Math.max(1, tickCount - 1)) * (validSeries.length - 1)));
+    }
+    const xTicksSvg = Array.from(tickIndices).map((idx) => {
+      const pt = mainPoints[idx];
+      const anchor = idx === 0 ? "start" : (idx === validSeries.length - 1 ? "end" : "middle");
+      return `<text class="md-chart-axis-text" x="${pt.x.toFixed(1)}" y="${H - 4}" text-anchor="${anchor}">${escapeHtml(formatTick(pt))}</text>`;
+    }).join("");
+
+    // Status dots for watch/elevated + glowing live endpoint
+    const markersSvg = mainPoints.map((pt, idx) => {
+      const st = pt.raw.status;
+      if (idx === mainPoints.length - 1) {
+        return `
+          <circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="5.5" fill="${strokeColor}" opacity="0.22" />
+          <circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3" fill="${strokeColor}" />
+        `;
+      }
+      if (st === "elevated") {
+        return `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.2" fill="var(--critical)" />`;
+      }
+      if (st === "watch") {
+        return `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="2.8" fill="var(--warning)" />`;
+      }
+      return "";
+    }).join("");
+
+    canvas.innerHTML = `
+      <svg class="md-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="Codex 全网满血率曲线">
+        <defs>
+          <linearGradient id="md-area-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${strokeColor}" stop-opacity="0.24" />
+            <stop offset="100%" stop-color="${strokeColor}" stop-opacity="0.01" />
+          </linearGradient>
+        </defs>
+        ${gridSvg}
+        ${xTicksSvg}
+        <path d="${areaPath}" fill="url(#md-area-grad)" />
+        ${basePath ? `<path class="md-chart-base-line" d="${basePath}" />` : ""}
+        <path class="md-chart-main-line ${toneClass}" d="${mainPath}" />
+        ${markersSvg}
+        <line id="md-hover-line" class="md-chart-crosshair hidden" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" />
+        <circle id="md-hover-dot" class="hidden" cx="0" cy="0" r="4" fill="var(--bg-surface)" stroke="${strokeColor}" stroke-width="2.2" />
+      </svg>
+    `;
+
+    if (caption) {
+      const vals = mainPoints.map((p) => p.pct);
+      const lo = Math.min(...vals).toFixed(1);
+      const hi = Math.max(...vals).toFixed(1);
+      caption.textContent = `${range === "30d" ? "近 30 天" : "近 24 小时"}区间：${lo}% ~ ${hi}% · 悬停查看各时刻`;
+    }
+
+    const svgEl = canvas.querySelector("svg");
+    const hoverLine = canvas.querySelector("#md-hover-line");
+    const hoverDot = canvas.querySelector("#md-hover-dot");
+    const statusLabelMap = {
+      normal: "正常",
+      watch: "关注",
+      elevated: "偏高异常",
+      insufficient: "样本较少",
+      unknown: "未知"
+    };
+
+    if (svgEl) {
+      svgEl.addEventListener("mousemove", (ev) => {
+        const rect = svgEl.getBoundingClientRect();
+        if (!rect.width) return;
+        const relX = ((ev.clientX - rect.left) / rect.width) * W;
+        let nearest = mainPoints[0];
+        let bestDist = Infinity;
+        for (const pt of mainPoints) {
+          const dist = Math.abs(pt.x - relX);
+          if (dist < bestDist) {
+            bestDist = dist;
+            nearest = pt;
+          }
+        }
+        if (hoverLine) {
+          hoverLine.setAttribute("x1", nearest.x.toFixed(1));
+          hoverLine.setAttribute("x2", nearest.x.toFixed(1));
+          hoverLine.classList.remove("hidden");
+        }
+        if (hoverDot) {
+          hoverDot.setAttribute("cx", nearest.x.toFixed(1));
+          hoverDot.setAttribute("cy", nearest.y.toFixed(1));
+          hoverDot.classList.remove("hidden");
+        }
+        if (tooltip) {
+          const timeText = range === "30d"
+            ? (nearest.raw.day_utc || formatMonthDayTime(nearest.raw.ts).slice(0, 5))
+            : (nearest.raw.is_live ? `实时 (${formatClock(nearest.raw.ts)})` : formatMonthDayTime(nearest.raw.ts));
+          const baseTxt = nearest.basePct !== null ? ` · 基线 ${nearest.basePct.toFixed(1)}%` : "";
+          const stTxt = statusLabelMap[nearest.raw.status] || "正常";
+          tooltip.innerHTML = `<strong>${escapeHtml(timeText)}</strong> · 满血率 <strong>${nearest.pct.toFixed(1)}%</strong>${escapeHtml(baseTxt)} · ${escapeHtml(stTxt)}`;
+          tooltip.classList.remove("hidden");
+          const pxX = (nearest.x / W) * rect.width;
+          const tipW = tooltip.offsetWidth || 220;
+          const left = Math.max(12, Math.min(rect.width - tipW - 8, pxX - tipW / 2));
+          tooltip.style.left = `${Math.round(left + 16)}px`;
+        }
+      });
+
+      svgEl.addEventListener("mouseleave", () => {
+        if (hoverLine) hoverLine.classList.add("hidden");
+        if (hoverDot) hoverDot.classList.add("hidden");
+        if (tooltip) tooltip.classList.add("hidden");
+      });
     }
   }
 
@@ -2264,6 +2537,14 @@
     document.getElementById("btn-refresh-pool")?.addEventListener("click", handleRefreshPoolQuotas);
     document.getElementById("btn-refresh-threads")?.addEventListener("click", handleSyncNow);
     document.getElementById("btn-refresh-modeldial")?.addEventListener("click", handleRefreshModelDial);
+    document.querySelectorAll("[data-md-range]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.mdChartRange = btn.dataset.mdRange === "30d" ? "30d" : "24h";
+        if (state.snapshot && state.snapshot.modeldial_status) {
+          renderModelDialChart(state.snapshot.modeldial_status);
+        }
+      });
+    });
     document.getElementById("btn-probe-current")?.addEventListener("click", () => handleProbeAccount(null));
     document.getElementById("btn-scan-untested")?.addEventListener("click", handleScanUntested);
     document.getElementById("btn-scan-all")?.addEventListener("click", handleScanAll);

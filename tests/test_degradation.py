@@ -169,6 +169,33 @@ class TestModelDialStatusParsingAndCache(unittest.TestCase):
                             "surge": True,
                         },
                         "last24h": {"rate": 0.19},
+                        "hourly24h": [
+                            {
+                                "hourStart": 1797573600,
+                                "rollingRate": 0.18,
+                                "rollingBaselineRate": 0.15,
+                                "rollingStatus": "normal",
+                                "hasEnoughSamples": True,
+                            },
+                            {
+                                "hourStart": 1797577200,
+                                "rollingRate": 0.25,
+                                "rollingBaselineRate": 0.16,
+                                "rollingStatus": "watch",
+                                "hasEnoughSamples": True,
+                                "isLivePoint": True,
+                            },
+                        ],
+                        "daily30d": [
+                            {
+                                "dayStart": 1797552000,
+                                "dayUtc": "2026-12-18",
+                                "rate": 0.20,
+                                "baselineRate": 0.16,
+                                "peakStatus": "watch",
+                                "hasEnoughSamples": True,
+                            }
+                        ],
                     }
                 },
             },
@@ -181,6 +208,12 @@ class TestModelDialStatusParsingAndCache(unittest.TestCase):
         self.assertAlmostEqual(parsed["fingerprint_full_strength_rate"], 0.725, places=4)
         self.assertEqual(parsed["fingerprint_trend"], "rising")
         self.assertTrue(parsed["fingerprint_surge"])
+        self.assertEqual(len(parsed["fingerprint_hourly_24h"]), 2)
+        self.assertAlmostEqual(parsed["fingerprint_hourly_24h"][1]["full_strength"], 0.75, places=4)
+        self.assertTrue(parsed["fingerprint_hourly_24h"][1]["is_live"])
+        self.assertEqual(len(parsed["fingerprint_daily_30d"]), 1)
+        self.assertAlmostEqual(parsed["fingerprint_daily_30d"][0]["full_strength"], 0.80, places=4)
+        self.assertEqual(parsed["fingerprint_daily_30d"][0]["day_utc"], "2026-12-18")
         # Ensure untrusted incident text is never forwarded
         self.assertNotIn("IGNORE PREVIOUS", json.dumps(parsed))
 

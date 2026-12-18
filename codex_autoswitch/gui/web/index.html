@@ -216,26 +216,45 @@
           </article>
         </div>
 
-        <!-- ModelDial Global Live Status & Local Health Strip -->
-        <section id="modeldial-strip" class="card modeldial-strip" aria-label="ModelDial 全网降智实况">
-          <div class="modeldial-strip-left">
-            <span id="md-dot" class="status-dot dot-muted"></span>
-            <span class="md-title">ModelDial 全网 Codex 实况</span>
-            <span id="md-official-pill" class="pill pill-neutral">官方检测中</span>
-            <span id="md-fp-pill" class="pill pill-neutral">群体指纹检测中</span>
-            <span id="md-metrics" class="md-metrics tabular">等待拉取（零额度）</span>
+        <!-- ModelDial Global Live Status & Full-Strength Time-Series Curve -->
+        <section id="modeldial-strip" class="card modeldial-card" aria-label="ModelDial 全网降智实况">
+          <div class="modeldial-strip">
+            <div class="modeldial-strip-left">
+              <span id="md-dot" class="status-dot dot-muted"></span>
+              <span class="md-title">ModelDial 全网 Codex 满血率实况</span>
+              <span id="md-official-pill" class="pill pill-neutral">官方检测中</span>
+              <span id="md-fp-pill" class="pill pill-neutral">群体指纹检测中</span>
+              <span id="md-metrics" class="md-metrics tabular">等待拉取（零额度）</span>
+            </div>
+            <div class="modeldial-strip-right">
+              <span id="md-local-summary" class="md-local-summary tabular">本机 6.3-astra：待测</span>
+              <div class="md-range-switch" role="tablist" aria-label="满血率曲线周期">
+                <button type="button" class="md-range-btn active" data-md-range="24h" aria-selected="true">24小时</button>
+                <button type="button" class="md-range-btn" data-md-range="30d" aria-selected="false">30天</button>
+              </div>
+              <button id="btn-refresh-modeldial" class="icon-btn icon-btn-sm" type="button" title="刷新 ModelDial 全网状态（60s 冷却）">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                  <path d="M3 3v5h5" />
+                  <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                  <path d="M16 16h5v5" />
+                </svg>
+              </button>
+              <a class="md-source-link" href="https://modeldial.com/status" target="_blank" rel="noopener noreferrer" title="在浏览器打开 ModelDial Live Status">modeldial.com/status ↗</a>
+            </div>
           </div>
-          <div class="modeldial-strip-right">
-            <span id="md-local-summary" class="md-local-summary tabular">本机 6.3-astra：待测</span>
-            <button id="btn-refresh-modeldial" class="icon-btn icon-btn-sm" type="button" title="刷新 ModelDial 全网状态（60s 冷却）">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-                <path d="M3 3v5h5" />
-                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-                <path d="M16 16h5v5" />
-              </svg>
-            </button>
-            <a class="md-source-link" href="https://modeldial.com/status" target="_blank" rel="noopener noreferrer" title="在浏览器打开 ModelDial Live Status">modeldial.com/status ↗</a>
+
+          <div id="md-chart-wrap" class="md-chart-wrap">
+            <div id="md-chart-canvas" class="md-chart-canvas">
+              <div class="md-chart-empty">正在加载全网满血率曲线…</div>
+            </div>
+            <div id="md-chart-tooltip" class="md-chart-tooltip hidden tabular" role="status"></div>
+            <div class="md-chart-legend">
+              <span class="md-legend-item"><span class="md-legend-line line-main"></span>全网满血率</span>
+              <span class="md-legend-item"><span class="md-legend-line line-base"></span>历史基线</span>
+              <span class="md-legend-item"><span class="md-legend-dot dot-warn"></span>关注 / 偏高异常点</span>
+              <span id="md-chart-caption" class="md-chart-caption tabular">悬停曲线查看各时间点满血率与基线</span>
+            </div>
           </div>
         </section>
 

@@ -232,6 +232,21 @@ def _safe_iso_utc(val: Any) -> Optional[str]:
     return None
 
 
+def _safe_day_utc(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
+        return cleaned
+    return None
+
+
+def _to_full_strength(rate: Optional[float]) -> Optional[float]:
+    if rate is None:
+        return None
+    return round(max(0.0, min(1.0, 1.0 - rate)), 4)
+
+
 def parse_modeldial_status_payload(
     raw_data: Any,
     *,
@@ -310,6 +325,64 @@ def parse_modeldial_status_payload(
     window_hours_val = _as_float_or_none(cw.get("windowHours"))
     window_hours = int(round(window_hours_val)) if window_hours_val is not None else None
 
+    # Allowlisted 24h hourly rolling time-series
+    hourly_24h: list[dict[str, Any]] = []
+    raw_hourly = fp_prod.get("hourly24h")
+    if isinstance(raw_hourly, list):
+        for item in raw_hourly[-48:]:
+            if not isinstance(item, dict):
+                continue
+            ts = _as_float_or_none(item.get("hourStart"))
+            if ts is None or ts <= 0:
+                continue
+            r_val = _as_float_or_none(item.get("rollingRate"))
+            if r_val is None:
+                r_val = _as_float_or_none(item.get("rate"))
+            b_val = _as_float_or_none(item.get("rollingBaselineRate"))
+            if b_val is None:
+                b_val = _as_float_or_none(item.get("baselineRate"))
+            st_raw = str(item.get("rollingStatus") or "unknown").strip().lower()
+            st_val = st_raw if st_raw in _ALLOWED_FP_STATUS else "unknown"
+            hourly_24h.append(
+                {
+                    "ts": int(round(ts)),
+                    "rate": round(r_val, 4) if r_val is not None else None,
+                    "full_strength": _to_full_strength(r_val),
+                    "baseline_rate": round(b_val, 4) if b_val is not None else None,
+                    "baseline_full_strength": _to_full_strength(b_val),
+                    "status": st_val,
+                    "has_enough_samples": bool(item.get("hasEnoughSamples", False)),
+                    "is_live": bool(item.get("isLivePoint", False)),
+                }
+            )
+
+    # Allowlisted 30d daily time-series
+    daily_30d: list[dict[str, Any]] = []
+    raw_daily = fp_prod.get("daily30d")
+    if isinstance(raw_daily, list):
+        for item in raw_daily[-60:]:
+            if not isinstance(item, dict):
+                continue
+            ts = _as_float_or_none(item.get("dayStart"))
+            if ts is None or ts <= 0:
+                continue
+            r_val = _as_float_or_none(item.get("rate"))
+            b_val = _as_float_or_none(item.get("baselineRate"))
+            st_raw = str(item.get("peakStatus") or "unknown").strip().lower()
+            st_val = st_raw if st_raw in _ALLOWED_FP_STATUS else "unknown"
+            daily_30d.append(
+                {
+                    "ts": int(round(ts)),
+                    "day_utc": _safe_day_utc(item.get("dayUtc")),
+                    "rate": round(r_val, 4) if r_val is not None else None,
+                    "full_strength": _to_full_strength(r_val),
+                    "baseline_rate": round(b_val, 4) if b_val is not None else None,
+                    "baseline_full_strength": _to_full_strength(b_val),
+                    "status": st_val,
+                    "has_enough_samples": bool(item.get("hasEnoughSamples", False)),
+                }
+            )
+
     return {
         "available": True,
         "product": product,
@@ -332,6 +405,8 @@ def parse_modeldial_status_payload(
         "fingerprint_window_hours": window_hours,
         "fingerprint_stale": bool(fp_root.get("stale", False)),
         "fingerprint_updated_at_utc": _safe_iso_utc(fp_root.get("updatedAtUtc")),
+        "fingerprint_hourly_24h": hourly_24h,
+        "fingerprint_daily_30d": daily_30d,
         "community_1h_issue_pct": _as_float_or_none(comm_1h.get("issuePct")),
         "community_1h_sample_sufficient": bool(comm_1h.get("sampleSufficient", False)),
         "community_1h_is_spike": bool(comm_1h.get("isSpike", False)),
@@ -394,7 +469,8 @@ class ModelDialStatusClient:
             cached = dict(self._cached) if self._cached is not None else None
         if not force and cached is not None:
             fetched_at = float(cached.get("fetched_at") or 0.0)
-            if now - fetched_at < effective_ttl:
+            has_series = isinstance(cached.get("fingerprint_hourly_24h"), list)
+            if has_series and (now - fetched_at) < effective_ttl:
                 return cached
 
         try:

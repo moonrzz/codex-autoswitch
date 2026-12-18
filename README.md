@@ -7,7 +7,7 @@
 面向 **Windows + Codex Desktop + Cockpit Tools** 的多账号自动化运维助手：提供 **现代桌面应用（Edge WebView2 + 系统托盘）** 与纯标准库 CLI 守护器。
 
 - **单账号直连模式**：零本地代理、零流量劫持。当当前账号 5 小时额度耗尽时，按风控节奏冷却、避开疑似降智账号并优先选用带重置额的高余量候选号，通过 Codex 原生队列与深链自动续跑所有被中断对话。
-- **本地离线降智指纹检测**：顶部集成只读 [ModelDial Live Status](https://modeldial.com/status) 全网 Codex 实况条（零额度），支持通过官方 `codex.exe --ephemeral` 无痕数字探针 + 本机离线 MIT 指纹核（默认对照 `gpt-6.3-astra`，内置 83 个参考模型）一键检测单号、未测账号或全池账号是否降智。
+- **本地离线降智指纹检测**：顶部集成只读 [ModelDial Live Status](https://modeldial.com/status) 全网 Codex 满血率曲线图（支持 24 小时 / 30 天切换与基线对比，零额度），支持通过官方 `codex.exe --ephemeral` 无痕数字探针 + 本机离线 MIT 指纹核（默认对照 `gpt-6.3-astra`，内置 83 个参考模型）一键检测单号、未测账号或全池账号是否降智。
 - **Cockpit 本地 API 网关模式自动联动**：自动识别 Cockpit Tools 当前是「单账号切换模式」还是「本地 API 网关代理模式」；一旦处于 API 网关模式，自动将所有 **已勾选且不降智** 的账号同步至 Cockpit API 号池，并自动移出取消勾选或新测出疑似降智的成员。
 
 ### 界面预览
