@@ -319,7 +319,7 @@
       const selected = accounts.filter((a) => a.in_pool);
       const combined = selected.reduce((sum, a) => sum + (a.hourly_remaining || 0), 0);
       return {
-        app_version: "0.1.0",
+        app_version: "0.2.0",
         cockpit_connected: true,
         cockpit_error: null,
         codex_cli_found: true,

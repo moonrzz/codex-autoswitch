@@ -18,7 +18,7 @@
 ## 快速开始（桌面应用）
 
 ### 方式 A：直接下载免安装 EXE（推荐）
-1. 前往 [GitHub Releases](https://github.com/moonrzz/codex-autoswitch/releases) 下载 `CodexAutoSwitch-v0.1.0-win64.zip`（或单独下载 `CodexAutoSwitch.exe`）。
+1. 前往 [GitHub Releases](https://github.com/moonrzz/codex-autoswitch/releases) 下载 `CodexAutoSwitch-v0.2.0-win64.zip`（或单独下载 `CodexAutoSwitch.exe`）。
 2. 解压后直接双击 `CodexAutoSwitch.exe` 即可启动（首次运行会自动在同目录生成 `config.json` 与 `data/`）。
 3. 确保 **Cockpit Tools** 已在后台运行，应用会自动同步账号与额度；勾选想要参与轮换的账号后，点击右上角 **「启动自动守护」** 即可。
 
@@ -42,8 +42,8 @@ python -m codex_autoswitch gui
 ### 自行打包独立 Windows EXE
 ```powershell
 pip install -r requirements.txt pyinstaller
-.\build-exe.ps1 -Version "0.1.0" -Clean
-# 产物输出至 dist\CodexAutoSwitch.exe 与 dist\CodexAutoSwitch-v0.1.0-win64.zip
+.\build-exe.ps1 -Version "0.2.0" -Clean
+# 产物输出至 dist\CodexAutoSwitch.exe 与 dist\CodexAutoSwitch-v0.2.0-win64.zip
 ```
 
 ### 桌面端核心功能
