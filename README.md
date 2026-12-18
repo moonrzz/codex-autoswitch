@@ -1,11 +1,14 @@
-# Codex AutoSwitch — Codex Desktop 无代理自动切号与原生续聊助手
+# Codex AutoSwitch — Codex Desktop 自动切号、离线降智检测与 Cockpit API 号池联动助手
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows)](https://github.com/moonrzz/codex-autoswitch/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![License](https://img.shields.io/badge/License-MIT-10B981)](LICENSE)
 
-面向 **Windows + Codex Desktop + Cockpit Tools** 的无代理多账号自动切号与原生续跑工具：提供 **现代桌面应用（Edge WebView2 + 系统托盘）** 与纯标准库 CLI 守护器。  
-当当前账号 5 小时额度耗尽时，自动按风控节奏冷却、调用 Cockpit Tools 切换至高余量候选号，并通过 Codex 原生队列与深链自动跳转并继续未完成对话——**全程零本地 API 代理网关、100% 官方直连 OpenAI**。
+面向 **Windows + Codex Desktop + Cockpit Tools** 的多账号自动化运维助手：提供 **现代桌面应用（Edge WebView2 + 系统托盘）** 与纯标准库 CLI 守护器。
+
+- **单账号直连模式**：零本地代理、零流量劫持。当当前账号 5 小时额度耗尽时，按风控节奏冷却、避开疑似降智账号并优先选用带重置额的高余量候选号，通过 Codex 原生队列与深链自动续跑所有被中断对话。
+- **本地离线降智指纹检测**：顶部集成只读 [ModelDial Live Status](https://modeldial.com/status) 全网 Codex 实况条（零额度），支持通过官方 `codex.exe --ephemeral` 无痕数字探针 + 本机离线 MIT 指纹核（默认对照 `gpt-6.3-astra`，内置 83 个参考模型）一键检测单号、未测账号或全池账号是否降智。
+- **Cockpit 本地 API 网关模式自动联动**：自动识别 Cockpit Tools 当前是「单账号切换模式」还是「本地 API 网关代理模式」；一旦处于 API 网关模式，自动将所有 **已勾选且不降智** 的账号同步至 Cockpit API 号池，并自动移出取消勾选或新测出疑似降智的成员。
 
 ### 界面预览
 
@@ -48,12 +51,26 @@ pip install -r requirements.txt pyinstaller
 
 ### 桌面端核心功能
 
-1. **号池自动同步与手动勾选**：每 30 秒自动同步 Cockpit Tools 本地缓存（零额外 OpenAI API 请求），支持通过复选框自由勾选参与自动切号的账号（`手动勾选` / `自动纳入新号`），实时展示 5h / 7d 剩余额度与重置倒计时，支持单号 / 池内按需刷新与一键手动切号。
+1. **号池自动同步与智能选号**：每 30 秒自动同步 Cockpit Tools 本地缓存（零额外 OpenAI API 请求），支持自由勾选参与轮换的账号（`手动勾选` / `自动纳入新号`），实时展示 5h / 7d 剩余额度、重置倒计时与 `+N 重置额`；切号选号时自动**避开疑似降智账号**并**优先选择带重置额的达标账号**。
 2. **一键启停自动守护**：顶部控制栏支持演练模式（Dry-Run）切换与一键启停后台守护，实时显示熔断器健康状态与近 1 小时切号次数。
-3. **会话监控与原生唤醒**：只读展示 `~/.codex` 近期主用户线程状态（自动过滤 subagent），支持直接发起原生 `codex queue` + `codex://threads/wake` 续聊唤醒。
+3. **会话监控与多并发原生续跑**：只读展示 `~/.codex` 近期主用户线程状态（自动过滤 subagent），切号完成后自动为所有因限额或重启被中断的主用户对话执行原生 `codex queue` + `codex://threads/wake` 续聊唤醒。
 4. **MSIX 自动升级热恢复**：即使 Windows Store 在后台静默升级了 Codex Desktop 并清理了旧版本目录，切号续跑时也会自动重新发现新版 `codex.exe`，不会中断续聊。
-5. **运行日志与可视化风控设置**：内置脱敏实时日志终端、切号历史记录表，以及冷却时间、随机抖动、每小时切号上限、最低额度阈值、托盘行为等热更新配置。
-6. **账号降智指纹检测与选号避让**：集成只读 [ModelDial Live Status](https://modeldial.com/status) 全网 Codex 实况条（零额度消耗），支持通过官方 `codex.exe exec --ephemeral --ignore-user-config` 发送无痕数字探针，并在本机离线运行 MIT 开源指纹核（`Ikaleio/lm-detector` + `xqy2006/ModelTrace`）比对目标模型（默认 `gpt-6.3-astra`）。账号卡片直观标注 `满血` / `相近` / `疑似降智`，自动切号时优先避开疑似降智号；支持 **「测当前号」**、**「一键测未测」**、**「一键测全部」** 与切号后自动首检（多号测试仅在任务空闲时静默执行，测完自动恢复原账号）。
+5. **运行日志与可视化风控设置**：内置脱敏实时日志终端、切号历史记录表，以及冷却时间、随机抖动、每小时切号上限、最低额度阈值、指纹检测与 API 号池策略等热更新配置。
+6. **本地离线降智指纹检测与全网实况**：集成只读 [ModelDial Live Status](https://modeldial.com/status) 全网 Codex 实况条（零额度消耗），通过官方 `codex.exe exec --ephemeral --ignore-user-config` 发送无痕数字探针并在本机离线运行 MIT 开源指纹核（`Ikaleio/lm-detector` + `xqy2006/ModelTrace`，默认对照 `gpt-6.3-astra`）。账号卡片直观标注 `满血` / `相近` / `疑似降智`（点击可查看 Top-3 分数与概率），提供 **「测当前号」**、**「一键测未测」**、**「一键测全部」** 与切号后自动首检（多号测试仅在任务空闲时静默执行，测完或停止后自动恢复原账号）。
+7. **Cockpit 运行模式自动识别 & 本地 API 号池联动**：自动只读判断当前处于「单账号切换模式」还是「本地 API 网关代理模式」（绝不读取明文密钥）。处于 API 网关模式时，通过官方 `cockpit-cli-bundled.exe api-service` 自动将所有 **已勾选且未判定降智** 的账号加入 API 号池，并自动移出取消勾选或新测出疑似降智的成员；账号卡片同步显示 `API 池` 徽章，支持随时手动「同步 API 池」。
+
+---
+
+## 降智指纹检测与 API 号池联动说明
+
+### 1. 离线降智指纹检测（适配每天手动体检）
+- **原理**：利用 LLM 在禁止使用代码/工具时凭直觉生成 1–355 随机整数序列的稳定统计偏置（边际频数 Hellinger 特征、分段顺序漂移、位置核、多滞后自相关及 WASM 跨回答精排），在本地离线与 83 个参考模型比对，判断后端是否疑似被静默路由至低档模型。
+- **零污染与防风控**：每次探测使用官方 `codex.exe exec --ephemeral --ignore-user-config --ignore-rules -s read-only -c model_reasoning_effort="low"`，不写会话记录、不污染桌面端对话列表；默认结果缓存 **24 小时**（`1440` 分钟），批量测试多号时号间自动叠加随机间隔（默认 `8~13s`）。
+- **前置要求**：首次检测会自动下载并 SHA-256 校验 MIT 开源指纹参考库（约 13 MB）到 `data/fingerprint/`，本机需有 Node.js（或 Codex 自带 Node 运行时）运行离线打分脚本。
+
+### 2. Cockpit 运行模式判定与 API 号池自动同步
+- **单账号切换模式**：`~/.codex/config.toml` 为 `model_provider = "openai"` 且 `auth.json` 为 `chatgpt` OAuth 模式（即使 Cockpit 后台开启了本地 API 监听也不会误判）。此时由守护器按限额自动切号并避开疑似降智账号。
+- **本地 API 网关代理模式**：检测到 `~/.codex/config.toml` 指向 Cockpit 本地网关（如 `localhost:8989/v1`）或 `auth.json` 切换为 `apikey` 且 Cockpit 本地网关启用。此时在同步、勾选号池或完成降智测试后，自动把 **已勾选且不降智** 的账号维护到 Cockpit API 服务号池中。
 
 ---
 
@@ -79,7 +96,7 @@ pip install -r requirements.txt pyinstaller
 风控闸门检查（最小切换间隔 / 每小时次数上限 / 连续失败熔断器）
         │
         ▼
-读取 Cockpit 缓存额度 → 仅对 Top N 候选按需 --refresh 确认真实余量
+读取 Cockpit 缓存额度 → 避开有效期内疑似降智号、优先重置额 → 仅对 Top N 候选按需 --refresh 确认真实余量
         │
         ▼
 随机防风控冷却等待（cooldown_before_switch_sec + random jitter）
@@ -91,8 +108,8 @@ pip install -r requirements.txt pyinstaller
 等待新账号绑定成功且新的 codex app-server PID 启动并稳定（post_switch_settle_sec）
         │
         ▼
-codex.exe queue --thread <UUID> --message "继续"
-  + 打开 codex://threads/wake/<UUID>（重试直至队列清空或新 turn 启动）
+对所有被限额/重启中断的主用户会话执行 codex.exe queue + codex://threads/wake/<UUID>
+  +（可选）切号后对新账号自动执行一次无痕降智首检
 ```
 
 ---
@@ -170,6 +187,7 @@ codex.exe queue --thread <UUID> --message "继续"
 | `max_switches_per_hour` | `3` | 每小时最大自动切号次数上限 |
 | `min_candidate_hourly_percent` | `15` | 目标账号 5 小时剩余额度最低阈值（%） |
 | `min_candidate_weekly_percent` | `10` | 目标账号 7 天剩余额度最低阈值（%） |
+| `prefer_reset_credits` | `true` | 满足最低额度阈值时，优先选择带可用重置额（`+N 重置额`）的账号 |
 | `refresh_top_candidates` | `2` | 切号前仅对缓存排名前 N 的候选按需刷新真实额度 |
 | `continue_prompt` | `"继续"` | 自动提交到原生队列的续聊提示词 |
 | `proactive_switch_only_percent` | `null` | 可选：空闲主动静默切号阈值。例如设为 `5` 时，若当前无运行中线程且最近完成线程显示 5h 剩余 `<= 5%`，自动静默切号且**不**发送“继续” |
@@ -180,7 +198,8 @@ codex.exe queue --thread <UUID> --message "继续"
 | `desktop_ready_timeout_sec` | `45.0` | 等待 Codex Desktop 重启就绪超时时间（秒） |
 | `wake_retries` | `3` | 触发 `codex://threads/wake/<UUID>` 最大重试次数 |
 | `wake_retry_interval_sec` | `6.0` | 每次唤醒后等待队列清空或新回合启动的检查窗口（秒） |
-| `focus_thread_window` | `false` | 唤醒时是否同时打开 `codex://threads/<UUID>` 将窗口切到该线程 |
+| `focus_thread_window` | `true` | 唤醒时是否同时打开 `codex://threads/<UUID>` 将窗口切到该线程 |
+| `continue_all_interrupted_threads` | `true` | 并行运行多个对话时，切号后同时续跑所有被限额或重启中断的主用户对话 |
 | `codex_home` | `""` | 自定义 `~/.codex` 路径（留空自动发现） |
 | `cockpit_cli_path` | `""` | 自定义 `cockpit-cli-bundled.exe` 路径（留空自动发现） |
 | `codex_cli_path` | `""` | 自定义 `codex.exe` 路径（留空自动发现，兼容 MSIX 升级） |
@@ -223,3 +242,13 @@ codex.exe queue --thread <UUID> --message "继续"
      python -m codex_autoswitch wake --thread <UUID> --dry-run
      ```
    - 确认无误后再去掉 `--dry-run` 执行一次真实唤醒。
+5. **在 Cockpit 本地 API 网关接管模式下点击「测降智」提示需切回单账号模式？**
+   - 本地 API 网关接管模式下 `~/.codex/auth.json` 为本地代理 `apikey` 鉴权，直接运行无痕 `codex exec` 无法区分直连单账号。建议先在 Cockpit 切回单账号模式执行 **「一键测未测 / 一键测全部」**，切回 API 网关模式后助手会自动把勾选且不降智的账号同步进 API 号池。
+
+---
+
+## 致谢与许可说明
+
+- 本项目源码以 **MIT License** 开源（见 [LICENSE](LICENSE)）。
+- 本地离线模型指纹打分核及参考库来自 MIT 开源项目 [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector) 与 [xqy2006/ModelTrace](https://github.com/xqy2006/ModelTrace)。
+- 顶部全网 Codex 实况条数据来自只读公开接口 [ModelDial Live Status](https://modeldial.com/status)（独立第三方观测信号，与本机实测结果相互隔离）。
