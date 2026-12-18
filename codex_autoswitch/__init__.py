@@ -4,7 +4,7 @@ from .config import AppConfig, load_config, save_default_config
 from .daemon import AutoSwitchDaemon, run_doctor
 from .native_continue import ContinueResult, NativeContinuer, validate_thread_uuid
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "__version__",

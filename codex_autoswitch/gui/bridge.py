@@ -27,8 +27,11 @@ from ..cockpit import (
     CockpitAccount,
     CockpitClient,
     CockpitError,
+    CockpitModeStatus,
     CodexStatus,
     _sanitize_text,
+    compute_desired_api_pool_ids,
+    detect_cockpit_mode,
     is_quota_eligible,
     mask_email,
 )
@@ -215,6 +218,7 @@ class AppBackend:
         open_folder_fn: Optional[Callable[[str], None]] = None,
         status_client_factory: Optional[Callable[[AppConfig], ModelDialStatusClient]] = None,
         prober_factory: Optional[Callable[[AppConfig], Optional[CodexFingerprintProber]]] = None,
+        mode_detector_fn: Optional[Callable[[AppConfig], CockpitModeStatus]] = None,
         random_fn: Optional[Callable[[float, float], float]] = None,
         account_refresh_cooldown_sec: float = 15.0,
         pool_refresh_cooldown_sec: float = 60.0,
@@ -231,6 +235,7 @@ class AppBackend:
         self._open_folder_fn = open_folder_fn or self._default_open_folder
         self._status_client_factory = status_client_factory
         self._prober_factory = prober_factory
+        self._mode_detector_fn = mode_detector_fn
         self._account_refresh_cooldown_sec = max(0.0, float(account_refresh_cooldown_sec))
         self._pool_refresh_cooldown_sec = max(0.0, float(pool_refresh_cooldown_sec))
 
@@ -313,10 +318,17 @@ class AppBackend:
         self._probe_round_total: int = 0
         self._probe_message: str = ""
         self._probe_last_summary: Optional[str] = None
-        self._next_auto_scan_at: Optional[float] = None
-        self._auto_scan_stop_event = threading.Event()
-        self._auto_scan_wake_event = threading.Event()
-        self._auto_scan_thread: Optional[threading.Thread] = None
+
+        # Cockpit operating mode (single_account vs api_gateway) & API pool sync state
+        self._cockpit_mode_status: CockpitModeStatus = CockpitModeStatus(
+            mode="single_account",
+            reason="等待同步检测 Cockpit 运行模式",
+        )
+        self._api_service_members: list[str] = []
+        self._api_pool_sync_lock = threading.Lock()
+        self._api_pool_last_sync_at: Optional[float] = None
+        self._api_pool_last_sync_summary: Optional[str] = None
+        self._api_pool_last_sync_error: Optional[str] = None
 
         # Load any existing disk-cached ModelDial live status (0 network calls)
         try:
@@ -446,6 +458,11 @@ class AppBackend:
             time_fn=self._time_fn,
         )
 
+    def _detect_cockpit_mode(self, config: AppConfig) -> CockpitModeStatus:
+        if self._mode_detector_fn is not None:
+            return self._mode_detector_fn(config)
+        return detect_cockpit_mode(resolve_codex_home(config.codex_home))
+
     # ------------------------------------------------------------------
     # Lifecycle hooks for app.py (hidden from pywebview JS API)
     # ------------------------------------------------------------------
@@ -475,43 +492,28 @@ class AppBackend:
 
     def start_background_sync(self) -> None:
         with self._lock:
-            if self._sync_thread is None or not self._sync_thread.is_alive():
-                self._sync_stop_event.clear()
-                self._sync_wake_event.clear()
-                thread = threading.Thread(
-                    target=self._sync_loop,
-                    name="codex-autoswitch-sync",
-                    daemon=True,
-                )
-                self._sync_thread = thread
-                thread.start()
-            if self._auto_scan_thread is None or not self._auto_scan_thread.is_alive():
-                self._auto_scan_stop_event.clear()
-                self._auto_scan_wake_event.clear()
-                scan_thread = threading.Thread(
-                    target=self._auto_scan_loop,
-                    name="codex-autoswitch-degradation-scheduler",
-                    daemon=True,
-                )
-                self._auto_scan_thread = scan_thread
-                scan_thread.start()
+            if self._sync_thread is not None and self._sync_thread.is_alive():
+                return
+            self._sync_stop_event.clear()
+            self._sync_wake_event.clear()
+            thread = threading.Thread(
+                target=self._sync_loop,
+                name="codex-autoswitch-sync",
+                daemon=True,
+            )
+            self._sync_thread = thread
+            thread.start()
 
     start_background_sync._serializable = False  # type: ignore[attr-defined]
 
     def stop_background_sync(self, timeout: float = 3.0) -> None:
         self._sync_stop_event.set()
         self._sync_wake_event.set()
-        self._auto_scan_stop_event.set()
-        self._auto_scan_wake_event.set()
         self._probe_stop_event.set()
         thread = self._sync_thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=max(0.1, float(timeout)))
         self._sync_thread = None
-        scan_thread = self._auto_scan_thread
-        if scan_thread is not None and scan_thread.is_alive() and scan_thread is not threading.current_thread():
-            scan_thread.join(timeout=max(0.1, float(timeout)))
-        self._auto_scan_thread = None
         probe_thread = self._probe_thread
         if probe_thread is not None and probe_thread.is_alive() and probe_thread is not threading.current_thread():
             probe_thread.join(timeout=max(0.1, float(timeout)))
@@ -573,6 +575,9 @@ class AppBackend:
         ttl_sec = max(5, int(cfg.degradation_cache_ttl_min)) * 60.0
         target_model = str(cfg.degradation_target_model or "gpt-6.3-astra")
         health_counts = {"healthy": 0, "near": 0, "degraded": 0, "unchecked": 0}
+        degraded_ids: set[str] = set()
+        verified_ok_ids: set[str] = set()
+        api_member_set = set(self._api_service_members)
 
         email_map: dict[str, str] = {}
         account_rows: list[dict[str, Any]] = []
@@ -616,10 +621,13 @@ class AppBackend:
             if health_obj["is_fresh"]:
                 if health_obj["verdict"] == "match":
                     health_counts["healthy"] += 1
+                    verified_ok_ids.add(acc.id)
                 elif health_obj["verdict"] == "near":
                     health_counts["near"] += 1
+                    verified_ok_ids.add(acc.id)
                 elif health_obj["verdict"] == "mismatch":
                     health_counts["degraded"] += 1
+                    degraded_ids.add(acc.id)
                 else:
                     health_counts["unchecked"] += 1
             else:
@@ -633,6 +641,7 @@ class AppBackend:
                     "tags": list(acc.tags or []),
                     "is_current": bool(current_id and acc.id == current_id),
                     "in_pool": in_pool,
+                    "in_api_pool": bool(acc.id in api_member_set),
                     "quota_status": quota_status,
                     "quota_updated_at": quota_updated_at,
                     "hourly_remaining": hourly_rem,
@@ -734,10 +743,41 @@ class AppBackend:
         )
         modeldial_status["refreshing"] = bool(self._modeldial_refreshing)
 
+        desired_api_ids = compute_desired_api_pool_ids(
+            self._accounts,
+            cfg,
+            degraded_ids,
+            verified_ok_ids=verified_ok_ids,
+        )
+        desired_api_set = set(desired_api_ids)
+        if cfg.api_pool_remove_excluded:
+            api_in_sync = api_member_set == desired_api_set
+        else:
+            api_in_sync = desired_api_set.issubset(api_member_set)
+        mode_st = self._cockpit_mode_status
+
         return {
             "app_version": __version__,
             "cockpit_connected": bool(self._cockpit_connected),
             "cockpit_error": self._cockpit_error,
+            "cockpit_mode": {
+                "mode": mode_st.mode,
+                "api_takeover_active": bool(mode_st.api_takeover_active),
+                "api_service_enabled": bool(mode_st.api_service_enabled),
+                "api_service_port": mode_st.api_service_port,
+                "api_gateway_mode": mode_st.api_gateway_mode,
+                "codex_model_provider": mode_st.codex_model_provider,
+                "codex_base_url": mode_st.codex_base_url,
+                "codex_auth_mode": mode_st.codex_auth_mode,
+                "reason": mode_st.reason,
+                "api_members": list(self._api_service_members),
+                "api_member_count": len(self._api_service_members),
+                "desired_member_count": len(desired_api_ids),
+                "in_sync": bool(api_in_sync),
+                "last_sync_at": self._api_pool_last_sync_at,
+                "last_sync_summary": self._api_pool_last_sync_summary,
+                "last_sync_error": self._api_pool_last_sync_error,
+            },
             "codex_cli_found": bool(self._codex_cli_found),
             "codex_uri_registered": bool(self._codex_uri_registered),
             "desktop_pids": list(self._desktop_pids),
@@ -774,7 +814,6 @@ class AppBackend:
                 "round_total": int(self._probe_round_total),
                 "message": self._probe_message,
                 "last_summary": self._probe_last_summary,
-                "next_auto_scan_at": self._next_auto_scan_at,
                 "asset_ready": bool(asset_info.get("ready", False)),
                 "asset_model_count": int(asset_info.get("model_count", 0) or 0),
                 "target_supported": asset_info.get("target_supported"),
@@ -825,6 +864,13 @@ class AppBackend:
             desktop_running = False
             accounts: list[CockpitAccount] = []
             quotas: dict[str, AccountQuota] = {}
+            api_members: Optional[list[str]] = None
+
+            try:
+                mode_status = self._detect_cockpit_mode(cfg)
+            except Exception as exc:
+                self._logger.debug("Cockpit mode detection failed: %s", exc)
+                mode_status = CockpitModeStatus(mode="single_account", reason="运行模式检测异常")
 
             try:
                 cockpit = self._make_cockpit(cfg)
@@ -846,6 +892,12 @@ class AppBackend:
                                 quotas[acc.id] = cockpit.get_quota(acc.id, refresh=False)
                             except Exception as exc:
                                 self._logger.debug("Cached quota read skipped for %s: %s", acc.id, exc)
+                        list_members_fn = getattr(cockpit, "list_api_service_members", None)
+                        if callable(list_members_fn):
+                            try:
+                                api_members = list(list_members_fn())
+                            except Exception as exc:
+                                self._logger.debug("API service members read skipped: %s", exc)
             except Exception as exc:
                 cockpit_connected = False
                 cockpit_error = _sanitize_text(str(exc))
@@ -884,6 +936,7 @@ class AppBackend:
             with self._lock:
                 self._cockpit_connected = cockpit_connected
                 self._cockpit_error = cockpit_error
+                self._cockpit_mode_status = mode_status
                 self._codex_cli_found = codex_cli_found
                 self._codex_uri_registered = codex_uri_registered
                 self._desktop_pids = desktop_pids
@@ -893,10 +946,25 @@ class AppBackend:
                 if cockpit_connected:
                     self._accounts = accounts
                     self._quotas = quotas
+                    if api_members is not None:
+                        self._api_service_members = api_members
                 self._threads = threads
                 self._last_sync_at = now
                 self._sync_in_progress = False
                 snapshot = self._build_snapshot_locked()
+
+            if (
+                cockpit_connected
+                and mode_status.mode == "api_gateway"
+                and cfg.api_pool_auto_sync
+            ):
+                synced_snap = self._reconcile_api_service_pool(
+                    cfg,
+                    force=False,
+                    reason="auto_sync",
+                )
+                if synced_snap is not None:
+                    snapshot = synced_snap
 
             self._notify_ui(snapshot)
             return snapshot
@@ -1111,6 +1179,9 @@ class AppBackend:
                 snapshot["pool"]["selected_count"],
                 snapshot["pool"]["total_count"],
             )
+            synced = self._reconcile_api_service_pool(new_cfg, force=False, reason="pool_selection")
+            if synced is not None:
+                snapshot = synced
             self._notify_ui(snapshot)
             return _ok(snapshot)
         except Exception as exc:
@@ -1260,9 +1331,11 @@ class AppBackend:
 
             if interval_changed:
                 self._sync_wake_event.set()
-            self._auto_scan_wake_event.set()
 
             self._logger.info("Configuration updated and saved (%d fields)", len(partial_dict))
+            synced = self._reconcile_api_service_pool(new_cfg, force=False, reason="config_update")
+            if synced is not None:
+                snapshot = synced
             self._notify_ui(snapshot)
             return _ok(snapshot)
         except Exception as exc:
@@ -1486,78 +1559,11 @@ class AppBackend:
 
         threading.Thread(target=_delayed, name="post-switch-degradation-probe", daemon=True).start()
 
-    def _auto_scan_loop(self) -> None:
-        """Low-frequency idle scheduler for staggered multi-account degradation inspection."""
-        while not self._auto_scan_stop_event.is_set():
-            with self._lock:
-                cfg = AppConfig.from_dict(self._config.to_dict())
-                enabled = bool(cfg.degradation_enabled and cfg.degradation_auto_scan_enabled)
-                interval_sec = max(30, int(cfg.degradation_auto_scan_interval_min)) * 60.0
-
-            if not enabled:
-                with self._lock:
-                    changed = self._next_auto_scan_at is not None
-                    self._next_auto_scan_at = None
-                    snap = self._build_snapshot_locked() if changed else None
-                if snap is not None:
-                    self._notify_ui(snap)
-                self._auto_scan_wake_event.clear()
-                self._auto_scan_wake_event.wait(timeout=30.0)
-                continue
-
-            now = float(self._time_fn())
-            with self._lock:
-                next_at = self._next_auto_scan_at
-                if next_at is None or next_at > now + interval_sec + 1200.0:
-                    jitter = float(self._random_fn(-300.0, 600.0))
-                    next_at = now + max(900.0, interval_sec + jitter)
-                    self._next_auto_scan_at = next_at
-                    snap = self._build_snapshot_locked()
-                else:
-                    snap = None
-            if snap is not None:
-                self._notify_ui(snap)
-
-            wait_sec = max(0.0, next_at - float(self._time_fn()))
-            if wait_sec > 0.0:
-                self._auto_scan_wake_event.clear()
-                self._auto_scan_wake_event.wait(timeout=min(wait_sec, 30.0))
-                continue
-
-            # Scheduled scan due: check safety preconditions first
-            with self._lock:
-                cfg = AppConfig.from_dict(self._config.to_dict())
-                busy = self._probe_busy
-                connected = self._cockpit_connected
-
-            if not (cfg.degradation_enabled and cfg.degradation_auto_scan_enabled):
-                continue
-
-            if not connected or busy or self._has_running_codex_threads(cfg):
-                # Defer gently by 5 minutes without interrupting active work
-                with self._lock:
-                    self._next_auto_scan_at = float(self._time_fn()) + 300.0
-                    snap = self._build_snapshot_locked()
-                self._notify_ui(snap)
-                continue
-
-            # Schedule next cycle before kicking off this run
-            jitter = float(self._random_fn(-300.0, 600.0))
-            with self._lock:
-                self._next_auto_scan_at = float(self._time_fn()) + max(900.0, interval_sec + jitter)
-            self._logger.info("Starting scheduled idle degradation scan for expired in-pool accounts...")
-            self._start_pool_scan_internal(
-                only_expired=True,
-                max_accounts=cfg.degradation_max_accounts_per_scan,
-                mode="scheduled_scan",
-            )
-
     def _build_scan_targets(
         self,
         cfg: AppConfig,
         *,
-        only_expired: bool,
-        max_accounts: Optional[int],
+        only_untested: bool,
     ) -> list[str]:
         now = float(self._time_fn())
         ttl_sec = max(5, int(cfg.degradation_cache_ttl_min)) * 60.0
@@ -1587,20 +1593,16 @@ class AppBackend:
                 ttl_sec=ttl_sec,
                 target_model=target_model,
             )
-            if only_expired and h_obj["is_fresh"]:
+            if only_untested and h_obj["is_fresh"]:
                 continue
             is_cur = 0 if (current_id and acc.id == current_id) else 1
             checked_at = float(h_obj["checked_at"] or 0.0)
             hourly_sort = -(hourly if hourly is not None else 50)
             candidates.append((is_cur, checked_at, hourly_sort, acc.id))
 
-        # Order: current account first (0 switch), then oldest/never-checked, then highest quota
+        # Order: current account first (0 switch), then never-tested/oldest, then highest quota
         candidates.sort()
-        ordered = [aid for _, _, _, aid in candidates]
-        cap = cfg.degradation_max_accounts_per_scan if max_accounts is None else int(max_accounts)
-        if cap > 0:
-            ordered = ordered[:cap]
-        return ordered
+        return [aid for _, _, _, aid in candidates]
 
     def _start_probe_worker(
         self,
@@ -1756,8 +1758,8 @@ class AppBackend:
 
                     # Staggered anti-risk delay before next account
                     if idx + 1 < len(account_ids) and not self._probe_stop_event.is_set():
-                        delay = max(3.0, float(cfg.degradation_scan_delay_sec)) + float(
-                            self._random_fn(0.0, 8.0)
+                        delay = max(2.0, float(cfg.degradation_scan_delay_sec)) + float(
+                            self._random_fn(0.0, 5.0)
                         )
                         with self._lock:
                             self._probe_progress_done = idx + 1
@@ -1808,6 +1810,9 @@ class AppBackend:
                     self._probe_message = ""
                     self._probe_last_summary = summary_text
                     final_snap = self._build_snapshot_locked()
+                synced = self._reconcile_api_service_pool(cfg, force=False, reason="probe_complete")
+                if synced is not None:
+                    final_snap = synced
                 self._notify_ui(final_snap)
 
         thread = threading.Thread(target=_worker, name=f"codex-degradation-{mode}", daemon=True)
@@ -1816,37 +1821,47 @@ class AppBackend:
         thread.start()
         return True, "started"
 
+    def _check_probe_mode_guard(self, cfg: AppConfig) -> Optional[str]:
+        try:
+            mode_st = self._detect_cockpit_mode(cfg)
+            with self._lock:
+                self._cockpit_mode_status = mode_st
+            if mode_st.mode == "api_gateway" and mode_st.codex_auth_mode in ("apikey", "api_key"):
+                return (
+                    "当前 Codex 处于 Cockpit 本地 API 网关接管模式（apikey 鉴权），无法直接逐号无痕探测 OpenAI；"
+                    "请先在 Cockpit 切回单账号模式测完降智，切回 API 模式后助手会自动把勾选且不降智的账号同步进 API 号池。"
+                )
+        except Exception:
+            pass
+        return None
+
     def _start_pool_scan_internal(
         self,
         *,
-        only_expired: bool,
-        max_accounts: Optional[int],
+        only_untested: bool,
         mode: str,
     ) -> tuple[bool, str]:
         with self._lock:
             cfg = AppConfig.from_dict(self._config.to_dict())
             current_id = self._current_account_id
+        mode_err = self._check_probe_mode_guard(cfg)
+        if mode_err:
+            return False, mode_err
         targets = self._build_scan_targets(
             cfg,
-            only_expired=only_expired,
-            max_accounts=max_accounts,
+            only_untested=only_untested,
         )
         if not targets:
-            return False, "当前池内所有可用账号的指纹缓存均在有效期内（如需重测请选择强制全测）"
+            if only_untested:
+                return False, "当前池内所有可用账号均已有有效测试结果，暂无未测账号"
+            return False, "当前池内没有可用（5h 额度 > 0%）账号可测试"
         has_non_current = any(aid != current_id for aid in targets)
         if has_non_current and self._has_running_codex_threads(cfg):
-            # If user is currently running Codex, only probe current account if it's in targets!
-            if current_id and current_id in targets:
-                targets = [current_id]
-                allow_switch = False
-            else:
-                return (
-                    False,
-                    "检测到 Codex 正在执行任务，暂不切换测试其他账号；可等待任务空闲后再巡检全池",
-                )
-        else:
-            allow_switch = True
-        return self._start_probe_worker(account_ids=targets, mode=mode, allow_switch=allow_switch)
+            return (
+                False,
+                "检测到 Codex 正在执行任务，为避免中断当前对话，请等待任务空闲后再执行多号批量测试（可先点「测当前号」）",
+            )
+        return self._start_probe_worker(account_ids=targets, mode=mode, allow_switch=True)
 
     def refresh_modeldial_status(self, force: bool = True) -> dict[str, Any]:
         """Fetch latest ModelDial Live Status summary (read-only, 60s min force cooldown)."""
@@ -1887,6 +1902,10 @@ class AppBackend:
             if not aid:
                 return _err("未指定账号且当前未检测到绑定账号")
 
+            mode_err = self._check_probe_mode_guard(cfg)
+            if mode_err:
+                return _err(mode_err)
+
             if not force:
                 rec = self._make_state_store(cfg).get_account_health(aid)
                 h = _format_account_health(
@@ -1918,17 +1937,27 @@ class AppBackend:
         except Exception as exc:
             return _err(exc)
 
-    def scan_pool_degradation(
-        self,
-        only_expired: bool = True,
-        max_accounts: Optional[int] = None,
-    ) -> dict[str, Any]:
-        """Start an idle-safe staggered degradation scan across in-pool accounts (async)."""
+    def scan_all_degradation(self) -> dict[str, Any]:
+        """One-click manual test of ALL usable in-pool accounts (forces re-test)."""
         try:
             ok, msg = self._start_pool_scan_internal(
-                only_expired=bool(only_expired),
-                max_accounts=max_accounts,
-                mode="pool_scan",
+                only_untested=False,
+                mode="scan_all",
+            )
+            if not ok:
+                return _err(msg)
+            with self._lock:
+                snapshot = self._build_snapshot_locked()
+            return _ok(snapshot)
+        except Exception as exc:
+            return _err(exc)
+
+    def scan_untested_degradation(self) -> dict[str, Any]:
+        """One-click manual test of all untested / expired / failed usable in-pool accounts."""
+        try:
+            ok, msg = self._start_pool_scan_internal(
+                only_untested=True,
+                mode="scan_untested",
             )
             if not ok:
                 return _err(msg)
@@ -1960,6 +1989,153 @@ class AppBackend:
             self._make_state_store(cfg).clear_account_health(aid)
             with self._lock:
                 snapshot = self._build_snapshot_locked()
+            synced = self._reconcile_api_service_pool(cfg, force=False, reason="health_cleared")
+            if synced is not None:
+                snapshot = synced
+            self._notify_ui(snapshot)
+            return _ok(snapshot)
+        except Exception as exc:
+            return _err(exc)
+
+    def _reconcile_api_service_pool(
+        self,
+        cfg: AppConfig,
+        *,
+        force: bool = False,
+        reason: str = "auto",
+    ) -> Optional[dict[str, Any]]:
+        """Synchronize Cockpit's local API Service pool with all checked, non-degraded accounts.
+
+        When `force=False`, executes ONLY when Cockpit is detected in `api_gateway` mode
+        and `cfg.api_pool_auto_sync` is enabled.
+        """
+        with self._api_pool_sync_lock:
+            with self._lock:
+                connected = self._cockpit_connected
+                mode_st = self._cockpit_mode_status
+                accounts = list(self._accounts)
+
+            if not connected or not accounts:
+                return None
+
+            if not force:
+                if mode_st.mode != "api_gateway" or not cfg.api_pool_auto_sync:
+                    return None
+
+            cockpit = self._make_cockpit(cfg)
+            if cockpit is None:
+                return None
+            list_fn = getattr(cockpit, "list_api_service_members", None)
+            add_fn = getattr(cockpit, "add_api_service_members", None)
+            rem_fn = getattr(cockpit, "remove_api_service_members", None)
+            if not (callable(list_fn) and callable(add_fn) and callable(rem_fn)):
+                return None
+
+            now = float(self._time_fn())
+            ttl_sec = max(5, int(cfg.degradation_cache_ttl_min)) * 60.0
+            target_model = str(cfg.degradation_target_model or "gpt-6.3-astra")
+            try:
+                health_map = self._make_state_store(cfg).get_all_account_health()
+            except Exception:
+                health_map = {}
+
+            degraded_ids: set[str] = set()
+            verified_ok_ids: set[str] = set()
+            for acc in accounts:
+                h_obj = _format_account_health(
+                    health_map.get(acc.id),
+                    now=now,
+                    ttl_sec=ttl_sec,
+                    target_model=target_model,
+                )
+                if h_obj["is_fresh"]:
+                    if h_obj["verdict"] == "mismatch":
+                        degraded_ids.add(acc.id)
+                    elif h_obj["verdict"] in ("match", "near"):
+                        verified_ok_ids.add(acc.id)
+
+            desired_ids = compute_desired_api_pool_ids(
+                accounts,
+                cfg,
+                degraded_ids,
+                verified_ok_ids=verified_ok_ids,
+            )
+            desired_set = set(desired_ids)
+
+            try:
+                current_members = list(list_fn())
+                current_set = set(current_members)
+                to_add = [aid for aid in desired_ids if aid not in current_set]
+                to_remove = (
+                    [aid for aid in current_members if aid not in desired_set]
+                    if cfg.api_pool_remove_excluded
+                    else []
+                )
+
+                if not to_add and not to_remove:
+                    with self._lock:
+                        self._api_service_members = current_members
+                        self._api_pool_last_sync_error = None
+                        if force:
+                            self._api_pool_last_sync_at = now
+                            self._api_pool_last_sync_summary = (
+                                f"API 号池已是最新（共 {len(current_members)} 个健康入池账号）"
+                            )
+                        return self._build_snapshot_locked()
+
+                if to_add:
+                    add_fn(to_add)
+                if to_remove:
+                    rem_fn(to_remove)
+
+                updated_members = list(list_fn())
+                parts = []
+                if to_add:
+                    parts.append(f"新增 {len(to_add)}")
+                if to_remove:
+                    parts.append(f"移出 {len(to_remove)}")
+                parts.append(f"当前池内 {len(updated_members)} 个")
+                summary = " · ".join(parts)
+                self._logger.info(
+                    "Synced Cockpit API service pool (%s): +%d / -%d -> %d member(s)",
+                    reason,
+                    len(to_add),
+                    len(to_remove),
+                    len(updated_members),
+                )
+                with self._lock:
+                    self._api_service_members = updated_members
+                    self._api_pool_last_sync_at = float(self._time_fn())
+                    self._api_pool_last_sync_summary = summary
+                    self._api_pool_last_sync_error = None
+                    return self._build_snapshot_locked()
+            except Exception as exc:
+                safe_err = _sanitize_text(str(exc))
+                self._logger.warning("Failed to sync Cockpit API service pool (%s): %s", reason, safe_err)
+                with self._lock:
+                    self._api_pool_last_sync_error = safe_err
+                    if force:
+                        raise
+                    return self._build_snapshot_locked()
+
+    def sync_api_pool_now(self) -> dict[str, Any]:
+        """Manually sync all checked & non-degraded accounts to Cockpit's local API Service pool."""
+        try:
+            with self._lock:
+                cfg = AppConfig.from_dict(self._config.to_dict())
+                connected = self._cockpit_connected
+            if not connected:
+                return _err("Cockpit Tools 未连接，无法同步 API 号池")
+            # Refresh mode detection first
+            try:
+                fresh_mode = self._detect_cockpit_mode(cfg)
+                with self._lock:
+                    self._cockpit_mode_status = fresh_mode
+            except Exception:
+                pass
+            snapshot = self._reconcile_api_service_pool(cfg, force=True, reason="manual")
+            if snapshot is None:
+                return _err("当前没有可同步的账号或 Cockpit CLI 不支持 api-service")
             self._notify_ui(snapshot)
             return _ok(snapshot)
         except Exception as exc:

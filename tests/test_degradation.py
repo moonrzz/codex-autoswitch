@@ -15,9 +15,13 @@ from typing import Any, Optional
 from codex_autoswitch.cockpit import (
     AccountQuota,
     CockpitAccount,
+    CockpitClient,
+    CockpitModeStatus,
     CodexStatus,
     QuotaWindow,
     SwitchResult,
+    compute_desired_api_pool_ids,
+    detect_cockpit_mode,
     select_best_candidate,
 )
 from codex_autoswitch.codex_monitor import ThreadActivity
@@ -67,6 +71,9 @@ class _FakeCockpit:
         self.quotas = dict(quotas)
         self.bound_id = bound_id
         self.switch_calls: list[tuple[str, bool]] = []
+        self.api_members: list[str] = []
+        self.api_add_calls: list[list[str]] = []
+        self.api_remove_calls: list[list[str]] = []
 
     def doctor(self) -> dict[str, Any]:
         return {"connected": True, "protocolVersion": 1, "targets": [{"id": "codex"}]}
@@ -89,6 +96,23 @@ class _FakeCockpit:
         self.switch_calls.append((account_id, bool(launch)))
         self.bound_id = account_id
         return SwitchResult(effect="switched", warnings=[])
+
+    def list_api_service_members(self) -> list[str]:
+        return list(self.api_members)
+
+    def add_api_service_members(self, account_ids: list[str]) -> dict[str, Any]:
+        ids = list(account_ids)
+        self.api_add_calls.append(ids)
+        for aid in ids:
+            if aid not in self.api_members:
+                self.api_members.append(aid)
+        return {"added": ids}
+
+    def remove_api_service_members(self, account_ids: list[str]) -> dict[str, Any]:
+        ids = list(account_ids)
+        self.api_remove_calls.append(ids)
+        self.api_members = [m for m in self.api_members if m not in set(ids)]
+        return {"removed": ids}
 
 
 class _FakeMonitor:
@@ -356,8 +380,7 @@ class TestBridgeDegradationWorkflow(unittest.TestCase):
         cfg = AppConfig(
             state_path=str(Path(td) / "data" / "state.json"),
             log_path=str(Path(td) / "data" / "autoswitch.log"),
-            degradation_scan_delay_sec=3.0,
-            degradation_max_accounts_per_scan=2,
+            degradation_scan_delay_sec=2.0,
         )
         save_config(cfg, cfg_path)
         accounts = [
@@ -456,6 +479,180 @@ class TestBridgeDegradationWorkflow(unittest.TestCase):
                 snap2 = backend.get_snapshot()["data"]
                 acc2_after = next(a for a in snap2["accounts"] if a["id"] == "acc_2")
                 self.assertEqual(acc2_after["health"]["verdict"], "unchecked")
+            finally:
+                backend.shutdown()
+
+    def test_scan_untested_and_scan_all_one_click_batch_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            backend, cockpit, probed = self._make_backend(td, running_thread=False)
+            try:
+                # Pre-populate acc_cur as already tested (fresh)
+                st = StateStore(Path(td) / "data" / "state.json")
+                st.record_account_health(
+                    "acc_cur",
+                    {
+                        "checked_at": 1797580000.0,
+                        "target_model": "gpt-6.3-astra",
+                        "verdict": "match",
+                        "predicted_label": "gpt-6.3-astra",
+                    },
+                )
+                # Reduce delay between accounts for fast unit test
+                backend.update_config({"degradation_scan_delay_sec": 2.0})
+                backend._probe_stop_event.wait = lambda timeout=None: False  # type: ignore[method-assign]
+
+                # 1. One-click scan_untested MUST skip acc_cur and test acc_2 + acc_3, then restore acc_cur
+                res_untested = backend.scan_untested_degradation()
+                self.assertTrue(res_untested["ok"])
+                for _ in range(100):
+                    if not backend.get_snapshot()["data"]["degradation"]["busy"]:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(set(probed), {"acc_2", "acc_3"})
+                self.assertEqual(cockpit.bound_id, "acc_cur")
+
+                # Calling scan_untested again when all are fresh returns clean notice
+                res_none = backend.scan_untested_degradation()
+                self.assertFalse(res_none["ok"])
+                self.assertIn("暂无未测账号", res_none["error"])
+
+                # 2. One-click scan_all MUST force re-test ALL 3 accounts (starting with acc_cur) and restore acc_cur
+                probed.clear()
+                res_all = backend.scan_all_degradation()
+                self.assertTrue(res_all["ok"])
+                for _ in range(100):
+                    if not backend.get_snapshot()["data"]["degradation"]["busy"]:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(probed[0], "acc_cur")
+                self.assertEqual(set(probed), {"acc_cur", "acc_2", "acc_3"})
+                self.assertEqual(cockpit.bound_id, "acc_cur")
+            finally:
+                backend.shutdown()
+
+
+class TestCockpitModeDetectionAndApiPoolSync(unittest.TestCase):
+    def test_detect_single_account_vs_api_gateway_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            codex_dir = Path(td) / "codex"
+            cockpit_dir = Path(td) / "cockpit"
+            codex_dir.mkdir()
+            cockpit_dir.mkdir()
+
+            # 1. Single-account OAuth mode even when Cockpit local API service is enabled in background
+            (cockpit_dir / "codex_local_access.json").write_text(
+                json.dumps({"enabled": True, "port": 8989, "gatewayMode": "native", "clientBaseUrlHost": "localhost"}),
+                encoding="utf-8",
+            )
+            (codex_dir / "config.toml").write_text('model_provider = "openai"\n', encoding="utf-8")
+            (codex_dir / "auth.json").write_text(
+                json.dumps({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "tokens": {"account_id": "x"}}),
+                encoding="utf-8",
+            )
+            st1 = detect_cockpit_mode(codex_dir, cockpit_dir)
+            self.assertEqual(st1.mode, "single_account")
+            self.assertFalse(st1.api_takeover_active)
+            self.assertTrue(st1.api_service_enabled)
+            self.assertEqual(st1.api_service_port, 8989)
+
+            # 2. Local gateway API mode via custom provider base_url pointing to localhost:8989
+            (codex_dir / "config.toml").write_text(
+                'model_provider = "cockpit_local"\n[model_providers.cockpit_local]\nbase_url = "http://localhost:8989/v1"\n',
+                encoding="utf-8",
+            )
+            st2 = detect_cockpit_mode(codex_dir, cockpit_dir)
+            self.assertEqual(st2.mode, "api_gateway")
+            self.assertTrue(st2.api_takeover_active)
+            self.assertEqual(st2.codex_base_url, "http://localhost:8989/v1")
+
+            # 3. Local gateway API mode via auth_mode=apikey + enabled local access
+            (codex_dir / "config.toml").write_text('model_provider = "openai"\n', encoding="utf-8")
+            (codex_dir / "auth.json").write_text(
+                json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "dummy", "tokens": None}),
+                encoding="utf-8",
+            )
+            st3 = detect_cockpit_mode(codex_dir, cockpit_dir)
+            self.assertEqual(st3.mode, "api_gateway")
+            self.assertTrue(st3.api_takeover_active)
+
+    def test_api_gateway_mode_auto_syncs_checked_non_degraded_accounts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clk = _Clock()
+            cfg_path = Path(td) / "config.json"
+            state_path = Path(td) / "data" / "state.json"
+            cfg = AppConfig(
+                state_path=str(state_path),
+                log_path=str(Path(td) / "data" / "autoswitch.log"),
+                pool_mode="manual",
+                allowed_account_ids=["acc_1", "acc_2"],  # acc_3 unchecked
+                api_pool_auto_sync=True,
+                api_pool_remove_excluded=True,
+            )
+            save_config(cfg, cfg_path)
+            st = StateStore(state_path)
+            # Mark acc_2 as suspected degraded; acc_1 healthy
+            st.record_account_health(
+                "acc_1",
+                {"checked_at": clk(), "target_model": "gpt-6.3-astra", "verdict": "match"},
+            )
+            st.record_account_health(
+                "acc_2",
+                {"checked_at": clk(), "target_model": "gpt-6.3-astra", "verdict": "mismatch"},
+            )
+
+            accounts = [
+                CockpitAccount(id="acc_1", email="one@example.com", plan="plus"),
+                CockpitAccount(id="acc_2", email="two@example.com", plan="pro"),
+                CockpitAccount(id="acc_3", email="three@example.com", plan="plus"),
+            ]
+            quotas = {a.id: _quota(a.id, 90, 90) for a in accounts}
+            cockpit = _FakeCockpit(accounts, quotas, bound_id="acc_1")
+            cockpit.api_members = ["acc_2", "acc_3"]  # stale degraded + unchecked members
+
+            mode_box = [
+                CockpitModeStatus(
+                    mode="single_account",
+                    api_takeover_active=False,
+                    api_service_enabled=True,
+                    api_service_port=8989,
+                )
+            ]
+            backend = AppBackend(
+                config_path=cfg_path,
+                cockpit_factory=lambda _c: cockpit,
+                monitor_factory=lambda _c: _FakeMonitor(running=False),
+                state_factory=lambda c: StateStore(Path(c.state_path)),
+                find_codex_cli_fn=lambda _o: Path(td) / "codex.exe",
+                mode_detector_fn=lambda _c: mode_box[0],
+                time_fn=clk,
+                auto_start_sync=False,
+            )
+            try:
+                # In single_account mode, sync_now MUST NOT modify Cockpit's API pool
+                backend.sync_now()
+                self.assertEqual(cockpit.api_add_calls, [])
+                self.assertEqual(cockpit.api_remove_calls, [])
+
+                # Switch detected mode to api_gateway -> sync_now MUST auto-sync: add acc_1, remove acc_2 (degraded) & acc_3 (unchecked)!
+                mode_box[0] = CockpitModeStatus(
+                    mode="api_gateway",
+                    api_takeover_active=True,
+                    api_service_enabled=True,
+                    api_service_port=8989,
+                    codex_auth_mode="apikey",
+                )
+                res = backend.sync_now()
+                self.assertTrue(res["ok"])
+                self.assertEqual(cockpit.api_members, ["acc_1"])
+                self.assertEqual(cockpit.api_add_calls, [["acc_1"]])
+                self.assertEqual(cockpit.api_remove_calls, [["acc_2", "acc_3"]])
+
+                # Checking acc_3 (unchecked health -> non-degraded) automatically adds acc_3 to API pool!
+                backend.set_pool_selection("manual", ["acc_1", "acc_2", "acc_3"])
+                self.assertEqual(set(cockpit.api_members), {"acc_1", "acc_3"})
+                snap = backend.get_snapshot()["data"]
+                self.assertTrue(snap["cockpit_mode"]["in_sync"])
+                self.assertEqual(snap["cockpit_mode"]["api_member_count"], 2)
             finally:
                 backend.shutdown()
 

@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, Sequence, Union
+from urllib.parse import urlparse
 
 from .config import AppConfig
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:  # Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
 
 if sys.platform == "win32":
     _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -108,6 +115,207 @@ class CodexStatus:
 class SwitchResult:
     effect: str
     warnings: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CockpitModeStatus:
+    """Detected operating mode of Cockpit Tools for Codex (`single_account` vs `api_gateway`)."""
+
+    mode: str  # "single_account" | "api_gateway"
+    api_takeover_active: bool = False
+    api_service_enabled: bool = False
+    api_service_port: Optional[int] = None
+    api_gateway_mode: Optional[str] = None
+    codex_model_provider: Optional[str] = None
+    codex_base_url: Optional[str] = None
+    codex_auth_mode: Optional[str] = None
+    reason: str = ""
+
+
+def _parse_toml_minimal(text: str) -> dict[str, Any]:
+    """Read non-secret top-level strings and `[model_providers.*]` sections cleanly."""
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+
+    # Lightweight regex fallback for Python 3.10 or partially non-standard TOML
+    out: dict[str, Any] = {"model_providers": {}}
+    current_provider: Optional[str] = None
+    in_top = True
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            in_top = False
+            m_prov = re.match(r'^\[model_providers\.([^\]]+)\]$', line)
+            if m_prov:
+                current_provider = m_prov.group(1).strip().strip('"').strip("'")
+                out["model_providers"].setdefault(current_provider, {})
+            else:
+                current_provider = None
+            continue
+        m_kv = re.match(r'^([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"', line)
+        if not m_kv:
+            m_kv = re.match(r"^([A-Za-z0-9_.-]+)\s*=\s*'([^']*)'", line)
+        if not m_kv:
+            continue
+        k, v = m_kv.group(1), m_kv.group(2)
+        if in_top and k in ("model_provider", "openai_base_url", "experimental_realtime_ws_base_url"):
+            out[k] = v
+        elif current_provider and k == "base_url":
+            out["model_providers"][current_provider]["base_url"] = v
+    return out
+
+
+def _is_local_gateway_url(url: str, *, expected_port: Optional[int], extra_host: str = "") -> bool:
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    local_hosts = {"localhost", "127.0.0.1", "::1"}
+    if extra_host:
+        local_hosts.add(extra_host.strip().lower())
+    if host not in local_hosts:
+        return False
+    if expected_port is not None and parsed.port is not None:
+        return int(parsed.port) == int(expected_port)
+    return True
+
+
+def detect_cockpit_mode(
+    codex_home: Union[Path, str],
+    cockpit_data_dir: Optional[Union[Path, str]] = None,
+) -> CockpitModeStatus:
+    """Detect whether Codex is currently using Cockpit's single-account mode or local API gateway mode.
+
+    100% read-only local inspection; NEVER reads or stores API keys or OAuth token values.
+    """
+    codex_dir = Path(codex_home)
+    cockpit_dir = Path(cockpit_data_dir) if cockpit_data_dir else (Path.home() / ".antigravity_cockpit")
+
+    api_service_enabled = False
+    api_service_port: Optional[int] = None
+    api_gateway_mode: Optional[str] = None
+    client_host = ""
+
+    local_access_path = cockpit_dir / "codex_local_access.json"
+    if local_access_path.is_file():
+        try:
+            la = json.loads(local_access_path.read_text(encoding="utf-8"))
+            if isinstance(la, dict):
+                api_service_enabled = bool(la.get("enabled", False))
+                port_val = _as_int_or_none(la.get("port"))
+                if port_val and port_val > 0:
+                    api_service_port = port_val
+                gw = la.get("gatewayMode")
+                if isinstance(gw, str) and gw.strip():
+                    api_gateway_mode = gw.strip()
+                ch = la.get("clientBaseUrlHost")
+                if isinstance(ch, str) and ch.strip():
+                    client_host = ch.strip()
+        except Exception:
+            pass
+
+    model_provider: Optional[str] = None
+    base_url: Optional[str] = None
+    ws_base_url: Optional[str] = None
+    config_toml = codex_dir / "config.toml"
+    if config_toml.is_file():
+        try:
+            parsed = _parse_toml_minimal(config_toml.read_text(encoding="utf-8", errors="replace"))
+            mp = parsed.get("model_provider")
+            if isinstance(mp, str) and mp.strip():
+                model_provider = mp.strip()
+            ob = parsed.get("openai_base_url")
+            if isinstance(ob, str) and ob.strip():
+                base_url = ob.strip()
+            wsb = parsed.get("experimental_realtime_ws_base_url")
+            if isinstance(wsb, str) and wsb.strip():
+                ws_base_url = wsb.strip()
+            providers = parsed.get("model_providers")
+            if model_provider and isinstance(providers, dict):
+                prov_cfg = providers.get(model_provider)
+                if isinstance(prov_cfg, dict):
+                    pb = prov_cfg.get("base_url")
+                    if isinstance(pb, str) and pb.strip():
+                        base_url = pb.strip()
+        except Exception:
+            pass
+
+    auth_mode: Optional[str] = None
+    has_api_key = False
+    has_oauth_tokens = False
+    auth_json = codex_dir / "auth.json"
+    if auth_json.is_file():
+        try:
+            auth_data = json.loads(auth_json.read_text(encoding="utf-8"))
+            if isinstance(auth_data, dict):
+                am = auth_data.get("auth_mode")
+                if isinstance(am, str) and am.strip():
+                    auth_mode = am.strip().lower()
+                has_api_key = bool(auth_data.get("OPENAI_API_KEY"))
+                tokens_obj = auth_data.get("tokens")
+                has_oauth_tokens = isinstance(tokens_obj, dict) and bool(tokens_obj)
+        except Exception:
+            pass
+
+    # Determine whether Codex is actively routed through Cockpit's local API gateway proxy
+    provider_lower = (model_provider or "").lower()
+    provider_is_cockpit = any(tag in provider_lower for tag in ("cockpit", "local_access", "codex_api", "gateway"))
+    url_is_local_gw = _is_local_gateway_url(
+        base_url or "", expected_port=api_service_port, extra_host=client_host
+    ) or _is_local_gateway_url(
+        ws_base_url or "", expected_port=api_service_port, extra_host=client_host
+    )
+    auth_is_apikey = (auth_mode in ("apikey", "api_key")) or (has_api_key and not has_oauth_tokens)
+
+    effective_url = base_url or ws_base_url
+    if url_is_local_gw or (provider_is_cockpit and api_service_enabled) or (auth_is_apikey and api_service_enabled):
+        port_hint = f":{api_service_port}" if api_service_port else ""
+        if url_is_local_gw and effective_url:
+            reason = f"Codex 已指向本地网关代理 ({effective_url})"
+        elif provider_is_cockpit:
+            reason = f"Codex provider 已切换为 {model_provider}（本地网关{port_hint}）"
+        else:
+            reason = f"Codex 当前为 API Key 模式且 Cockpit 本地网关已启用 ({port_hint or 'localhost'})"
+        return CockpitModeStatus(
+            mode="api_gateway",
+            api_takeover_active=True,
+            api_service_enabled=api_service_enabled,
+            api_service_port=api_service_port,
+            api_gateway_mode=api_gateway_mode,
+            codex_model_provider=model_provider,
+            codex_base_url=effective_url,
+            codex_auth_mode=auth_mode,
+            reason=reason,
+        )
+
+    if api_service_enabled and api_service_port:
+        reason = f"Codex 当前使用单账号直连模式（Cockpit 本地 API 服务后台开启于 :{api_service_port}）"
+    else:
+        reason = "Codex 当前使用单账号切换模式（官方直连 OpenAI）"
+    return CockpitModeStatus(
+        mode="single_account",
+        api_takeover_active=False,
+        api_service_enabled=api_service_enabled,
+        api_service_port=api_service_port,
+        api_gateway_mode=api_gateway_mode,
+        codex_model_provider=model_provider,
+        codex_base_url=effective_url,
+        codex_auth_mode=auth_mode,
+        reason=reason,
+    )
 
 
 def _as_int_or_none(value: Any) -> Optional[int]:
@@ -304,6 +512,50 @@ class CockpitClient:
             warnings=warnings,
         )
 
+    def list_api_service_members(self) -> list[str]:
+        """Return account IDs currently enrolled in Cockpit's local Codex API Service pool."""
+        data = self._run_json(["api-service", "members", "--json"])
+        items: Any = data
+        if isinstance(data, dict):
+            for key in ("members", "accountIds", "accounts", "items"):
+                if isinstance(data.get(key), list):
+                    items = data[key]
+                    break
+        if not isinstance(items, list):
+            raise CockpitError("Unexpected api-service members payload (expected JSON array)")
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            acc_id = ""
+            if isinstance(item, str):
+                acc_id = item.strip()
+            elif isinstance(item, dict):
+                for key in ("accountId", "account_id", "id"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip():
+                        acc_id = val.strip()
+                        break
+            if acc_id and acc_id not in seen:
+                seen.add(acc_id)
+                out.append(acc_id)
+        return out
+
+    def add_api_service_members(self, account_ids: Sequence[str]) -> dict[str, Any]:
+        """Add one or more Codex accounts to Cockpit's local API Service pool."""
+        ids = [str(aid).strip() for aid in account_ids if str(aid or "").strip()]
+        if not ids:
+            return {"added": [], "skipped": []}
+        data = self._run_json(["api-service", "add", *ids, "--json"])
+        return data if isinstance(data, dict) else {"result": data}
+
+    def remove_api_service_members(self, account_ids: Sequence[str]) -> dict[str, Any]:
+        """Remove one or more Codex accounts from Cockpit's local API Service pool."""
+        ids = [str(aid).strip() for aid in account_ids if str(aid or "").strip()]
+        if not ids:
+            return {"removed": [], "skipped": []}
+        data = self._run_json(["api-service", "remove", *ids, "--json"])
+        return data if isinstance(data, dict) else {"result": data}
+
 
 def _meets_quota_threshold(
     quota: Optional[AccountQuota],
@@ -356,6 +608,45 @@ def is_quota_eligible(
 ) -> bool:
     """Return True if an account's quota satisfies configured 5h/7d thresholds."""
     return _meets_quota_threshold(quota, config, allow_stale=allow_stale)
+
+
+def compute_desired_api_pool_ids(
+    accounts: Sequence[CockpitAccount],
+    config: AppConfig,
+    degraded_account_ids: Optional[set[str]] = None,
+    *,
+    verified_ok_ids: Optional[set[str]] = None,
+) -> list[str]:
+    """Compute accounts that should be in Cockpit's local API Service pool:
+    all checked (in-pool) accounts that are NOT suspected-degraded.
+    """
+    pool_mode = str(getattr(config, "pool_mode", "all") or "all").strip().lower()
+    allowed = set(config.allowed_account_ids)
+    excluded = set(config.excluded_account_ids)
+    degraded = set(degraded_account_ids or ())
+    require_verified = bool(getattr(config, "api_pool_require_verified", False))
+    verified = set(verified_ok_ids or ())
+
+    desired: list[str] = []
+    seen: set[str] = set()
+    for acc in accounts:
+        aid = acc.id
+        if not aid or aid in seen:
+            continue
+        if aid in excluded:
+            continue
+        if pool_mode == "manual":
+            if aid not in allowed:
+                continue
+        elif allowed and aid not in allowed:
+            continue
+        if aid in degraded:
+            continue
+        if require_verified and aid not in verified:
+            continue
+        seen.add(aid)
+        desired.append(aid)
+    return desired
 
 
 def select_best_candidate(

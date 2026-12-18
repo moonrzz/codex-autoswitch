@@ -561,10 +561,12 @@ class TestAppBackendBridge(unittest.TestCase):
                     "refresh_modeldial_status",
                     "refresh_pool_quotas",
                     "reset_config_defaults",
-                    "scan_pool_degradation",
+                    "scan_all_degradation",
+                    "scan_untested_degradation",
                     "set_pool_selection",
                     "start_watcher",
                     "stop_watcher",
+                    "sync_api_pool_now",
                     "sync_now",
                     "update_config",
                 }

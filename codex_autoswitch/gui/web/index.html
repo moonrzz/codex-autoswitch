@@ -99,6 +99,11 @@
             <span class="status-key">Desktop</span>
             <span id="footer-desktop-text" class="status-val tabular">检测中</span>
           </div>
+          <div class="status-row" id="footer-mode-row" title="自动识别 Cockpit Tools 当前运行模式">
+            <span id="footer-mode-dot" class="status-dot dot-muted"></span>
+            <span class="status-key">运行模式</span>
+            <span id="footer-mode-text" class="status-val">检测中</span>
+          </div>
         </div>
 
         <button id="theme-toggle-btn" class="theme-toggle" type="button" title="切换深色 / 浅色主题">
@@ -240,6 +245,7 @@
             <div class="panel-title-group">
               <div class="panel-title-row">
                 <h2 class="panel-title">Cockpit Tools 账号池</h2>
+                <span id="cockpit-mode-pill" class="pill pill-neutral" title="自动检测当前处于单账号切换模式还是本地 API 网关模式">模式检测中</span>
                 <span id="sync-status-pill" class="sync-pill hidden">
                   <span class="spinner-xs"></span> 同步中
                 </span>
@@ -274,14 +280,35 @@
                 <span>测当前号</span>
               </button>
 
-              <button id="btn-scan-pool" class="btn btn-secondary" type="button" title="在 Codex 空闲时错峰巡检池内账号是否降智（测完自动切回原号）">
+              <button id="btn-scan-untested" class="btn btn-secondary" type="button" title="一键测试池内尚未测试（或缓存过期/异常）的可用账号，测完自动切回原号">
                 <span class="btn-icon" aria-hidden="true">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                     <path d="m9 12 2 2 4-4" />
                   </svg>
                 </span>
-                <span id="btn-scan-pool-label">巡检降智</span>
+                <span id="btn-scan-untested-label">一键测未测</span>
+              </button>
+
+              <button id="btn-scan-all" class="btn btn-secondary" type="button" title="一键强制重新测试池内全部可用账号是否降智，测完自动切回原号">
+                <span class="btn-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                  </svg>
+                </span>
+                <span id="btn-scan-all-label">一键测全部</span>
+              </button>
+
+              <button id="btn-sync-api-pool" class="btn btn-secondary hidden" type="button" title="立即将所有已勾选且未判定降智的账号同步至 Cockpit 本地 API 号池">
+                <span class="btn-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="3" width="20" height="7" rx="2" />
+                    <rect x="2" y="14" width="20" height="7" rx="2" />
+                    <line x1="6" y1="6.5" x2="6.01" y2="6.5" />
+                    <line x1="6" y1="17.5" x2="6.01" y2="17.5" />
+                  </svg>
+                </span>
+                <span id="btn-sync-api-pool-label">同步 API 池</span>
               </button>
 
               <button id="btn-refresh-pool" class="btn btn-secondary" type="button" title="仅对已入池账号按需发起一次实时额度刷新（内置 60s 全局冷却防风控）">
@@ -317,7 +344,7 @@
             </div>
             <div class="degradation-bar-right">
               <span id="deg-bar-next" class="deg-bar-meta tabular"></span>
-              <button id="btn-cancel-scan" class="btn btn-danger btn-sm hidden" type="button">停止巡检</button>
+              <button id="btn-cancel-scan" class="btn btn-danger btn-sm hidden" type="button">停止测试</button>
             </div>
           </div>
 
@@ -594,7 +621,7 @@
               <button id="btn-clear-health-cache" class="btn btn-ghost btn-sm" type="button">清空指纹缓存</button>
             </div>
 
-            <div class="field-grid field-grid-3">
+            <div class="field-grid">
               <label class="field">
                 <span class="field-label">目标对照模型</span>
                 <input type="text" name="degradation_target_model" list="degradation-model-list" class="input mono" placeholder="gpt-6.3-astra" />
@@ -622,30 +649,18 @@
 
               <label class="field">
                 <span class="field-label">结果缓存有效期 (分钟)</span>
-                <input type="number" step="5" min="5" max="1440" name="degradation_cache_ttl_min" class="input tabular" />
-                <span class="field-hint">有效期内不重复消耗额度重测，切号避让基于有效结果</span>
+                <input type="number" step="30" min="5" max="10080" name="degradation_cache_ttl_min" class="input tabular" />
+                <span class="field-hint">默认 1440 分钟（24 小时，适配每天手动测试一次）；有效期内“测未测”会自动跳过</span>
               </label>
 
               <label class="field">
-                <span class="field-label">多号巡检基础间隔 (秒)</span>
-                <input type="number" step="1" min="3" max="120" name="degradation_scan_delay_sec" class="input tabular" />
-                <span class="field-hint">逐号巡检时自动叠加 0~8 秒随机抖动防风控</span>
-              </label>
-
-              <label class="field">
-                <span class="field-label">定时巡检周期 (分钟)</span>
-                <input type="number" step="10" min="30" max="720" name="degradation_auto_scan_interval_min" class="input tabular" />
-                <span class="field-hint">开启空闲定时低频巡检后的基础间隔（附加随机抖动）</span>
-              </label>
-
-              <label class="field">
-                <span class="field-label">单轮最多巡检账号数</span>
-                <input type="number" step="1" min="0" max="50" name="degradation_max_accounts_per_scan" class="input tabular" />
-                <span class="field-hint">多账号推荐每次错峰测 3~6 个（0 表示测完全部过期号）</span>
+                <span class="field-label">批量测试号间间隔 (秒)</span>
+                <input type="number" step="1" min="2" max="120" name="degradation_scan_delay_sec" class="input tabular" />
+                <span class="field-hint">一键批量测试多号时自动叠加 0~5 秒随机抖动防风控</span>
               </label>
             </div>
 
-            <div class="switch-list switch-list-2col">
+            <div class="switch-list">
               <label class="switch-row">
                 <div class="switch-copy">
                   <span class="switch-title">切号时自动避开 / 降权疑似降智账号</span>
@@ -666,19 +681,37 @@
 
               <label class="switch-row">
                 <div class="switch-copy">
-                  <span class="switch-title">开启空闲定时低频巡检</span>
-                  <span class="switch-desc">仅在 Codex 无运行中任务时按周期错峰巡检过期账号，工作时自动延后</span>
+                  <span class="switch-title">展示 ModelDial 全网 Codex 实况条</span>
+                  <span class="switch-desc">每 10 分钟只读缓存拉取官方故障与全网群体降智率（零额度消耗）</span>
                 </div>
-                <input type="checkbox" name="degradation_auto_scan_enabled" />
+                <input type="checkbox" name="modeldial_status_enabled" />
                 <span class="switch-track" aria-hidden="true"></span>
               </label>
 
               <label class="switch-row">
                 <div class="switch-copy">
-                  <span class="switch-title">展示 ModelDial 全网 Codex 实况条</span>
-                  <span class="switch-desc">每 10 分钟只读缓存拉取官方故障与全网群体降智率（零额度消耗）</span>
+                  <span class="switch-title">本地 API 网关模式下自动同步账号池</span>
+                  <span class="switch-desc">自动识别 Cockpit 是否处于本地 API 网关代理模式；开启后自动把所有已勾选且不降智的账号加入 API 号池</span>
                 </div>
-                <input type="checkbox" name="modeldial_status_enabled" />
+                <input type="checkbox" name="api_pool_auto_sync" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">API 号池自动移出取消勾选或疑似降智账号</span>
+                  <span class="switch-desc">同步 API 号池时，自动移除被取消勾选或新测出疑似降智的成员</span>
+                </div>
+                <input type="checkbox" name="api_pool_remove_excluded" />
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">API 号池仅加入已实测满血/相近账号</span>
+                  <span class="switch-desc">关闭（推荐）：所有勾选且未标红降智的账号都可加入；开启：仅当天通过指纹实测满血/相近的账号才加入</span>
+                </div>
+                <input type="checkbox" name="api_pool_require_verified" />
                 <span class="switch-track" aria-hidden="true"></span>
               </label>
             </div>

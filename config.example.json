@@ -32,13 +32,13 @@
   "degradation_enabled": true,
   "degradation_target_model": "gpt-6.3-astra",
   "degradation_reasoning_effort": "low",
-  "degradation_cache_ttl_min": 60,
+  "degradation_cache_ttl_min": 1440,
   "degradation_check_after_switch": true,
   "degradation_avoid_degraded": true,
-  "degradation_auto_scan_enabled": false,
-  "degradation_auto_scan_interval_min": 90,
-  "degradation_scan_delay_sec": 12.0,
-  "degradation_max_accounts_per_scan": 4,
+  "degradation_scan_delay_sec": 8.0,
   "modeldial_status_enabled": true,
-  "modeldial_status_interval_min": 10
+  "modeldial_status_interval_min": 10,
+  "api_pool_auto_sync": true,
+  "api_pool_remove_excluded": true,
+  "api_pool_require_verified": false
 }

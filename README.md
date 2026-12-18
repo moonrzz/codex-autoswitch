@@ -18,7 +18,7 @@
 ## 快速开始（桌面应用）
 
 ### 方式 A：直接下载免安装 EXE（推荐）
-1. 前往 [GitHub Releases](https://github.com/moonrzz/codex-autoswitch/releases) 下载 `CodexAutoSwitch-v0.2.0-win64.zip`（或单独下载 `CodexAutoSwitch.exe`）。
+1. 前往 [GitHub Releases](https://github.com/moonrzz/codex-autoswitch/releases) 下载 `CodexAutoSwitch-v0.2.1-win64.zip`（或单独下载 `CodexAutoSwitch.exe`）。
 2. 解压后直接双击 `CodexAutoSwitch.exe` 即可启动（首次运行会自动在同目录生成 `config.json` 与 `data/`）。
 3. 确保 **Cockpit Tools** 已在后台运行，应用会自动同步账号与额度；勾选想要参与轮换的账号后，点击右上角 **「启动自动守护」** 即可。
 
@@ -42,8 +42,8 @@ python -m codex_autoswitch gui
 ### 自行打包独立 Windows EXE
 ```powershell
 pip install -r requirements.txt pyinstaller
-.\build-exe.ps1 -Version "0.2.0" -Clean
-# 产物输出至 dist\CodexAutoSwitch.exe 与 dist\CodexAutoSwitch-v0.2.0-win64.zip
+.\build-exe.ps1 -Version "0.2.1" -Clean
+# 产物输出至 dist\CodexAutoSwitch.exe 与 dist\CodexAutoSwitch-v0.2.1-win64.zip
 ```
 
 ### 桌面端核心功能
@@ -53,7 +53,7 @@ pip install -r requirements.txt pyinstaller
 3. **会话监控与原生唤醒**：只读展示 `~/.codex` 近期主用户线程状态（自动过滤 subagent），支持直接发起原生 `codex queue` + `codex://threads/wake` 续聊唤醒。
 4. **MSIX 自动升级热恢复**：即使 Windows Store 在后台静默升级了 Codex Desktop 并清理了旧版本目录，切号续跑时也会自动重新发现新版 `codex.exe`，不会中断续聊。
 5. **运行日志与可视化风控设置**：内置脱敏实时日志终端、切号历史记录表，以及冷却时间、随机抖动、每小时切号上限、最低额度阈值、托盘行为等热更新配置。
-6. **账号降智指纹检测与选号避让**：集成只读 [ModelDial Live Status](https://modeldial.com/status) 全网 Codex 实况条（零额度消耗），支持通过官方 `codex.exe exec --ephemeral --ignore-user-config` 发送无痕数字探针，并在本机离线运行 MIT 开源指纹核（`Ikaleio/lm-detector` + `xqy2006/ModelTrace`）比对目标模型（默认 `gpt-6.3-astra`）。账号卡片直观标注 `满血` / `相近` / `疑似降智`，自动切号时优先避开疑似降智号；支持单号点测、切号后自动首检与空闲错峰低频巡检（任务运行中自动延后，测完自动恢复原账号）。
+6. **账号降智指纹检测与选号避让**：集成只读 [ModelDial Live Status](https://modeldial.com/status) 全网 Codex 实况条（零额度消耗），支持通过官方 `codex.exe exec --ephemeral --ignore-user-config` 发送无痕数字探针，并在本机离线运行 MIT 开源指纹核（`Ikaleio/lm-detector` + `xqy2006/ModelTrace`）比对目标模型（默认 `gpt-6.3-astra`）。账号卡片直观标注 `满血` / `相近` / `疑似降智`，自动切号时优先避开疑似降智号；支持 **「测当前号」**、**「一键测未测」**、**「一键测全部」** 与切号后自动首检（多号测试仅在任务空闲时静默执行，测完自动恢复原账号）。
 
 ---
 
@@ -187,14 +187,14 @@ codex.exe queue --thread <UUID> --message "继续"
 | `state_path` | `"data/state.json"` | 守护状态与切号历史持久化路径 |
 | `log_path` | `"data/autoswitch.log"` | 轮转日志路径（永不记录明文 token 或完整邮箱） |
 | `degradation_target_model` | `"gpt-6.3-astra"` | 降智指纹检测的对照目标模型 slug |
-| `degradation_cache_ttl_min` | `60` | 单账号指纹检测结果缓存有效期（分钟） |
+| `degradation_cache_ttl_min` | `1440` | 单账号指纹检测结果缓存有效期（分钟，默认 24 小时，适配每天手动测试） |
 | `degradation_avoid_degraded` | `true` | 自动选号时自动降权/避开有效期内判定为疑似降智的账号 |
 | `degradation_check_after_switch` | `true` | 切号完成后若新账号无有效指纹缓存，自动无痕首检一次 |
-| `degradation_auto_scan_enabled` | `false` | 是否开启空闲定时低频错峰巡检（Codex 有任务运行时自动延后） |
-| `degradation_auto_scan_interval_min` | `90` | 定时低频巡检基础间隔（分钟，自动叠加随机抖动） |
-| `degradation_scan_delay_sec` | `12.0` | 多账号顺序巡检时的号间基础间隔（秒，叠加 0~8s 随机抖动） |
-| `degradation_max_accounts_per_scan` | `4` | 单轮定时巡检最多检测的过期账号数（`0` 表示不限制） |
+| `degradation_scan_delay_sec` | `8.0` | 一键批量测试多号时的号间基础间隔（秒，自动叠加 0~5s 随机抖动防风控） |
 | `modeldial_status_enabled` | `true` | 顶部展示只读 [ModelDial Live Status](https://modeldial.com/status) 全网 Codex 实况条（零额度） |
+| `api_pool_auto_sync` | `true` | 自动识别 Cockpit 处于本地 API 网关代理模式时，将勾选且不降智的账号自动同步至 API 号池 |
+| `api_pool_remove_excluded` | `true` | 同步 API 号池时自动移出被取消勾选或新测出疑似降智的账号 |
+| `api_pool_require_verified` | `false` | 严格模式：仅将已通过指纹实测满血/相近的账号同步至 API 号池 |
 
 ---
 

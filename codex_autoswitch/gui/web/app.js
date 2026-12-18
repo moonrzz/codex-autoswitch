@@ -204,15 +204,15 @@
       degradation_enabled: true,
       degradation_target_model: "gpt-6.3-astra",
       degradation_reasoning_effort: "low",
-      degradation_cache_ttl_min: 60,
+      degradation_cache_ttl_min: 1440,
       degradation_check_after_switch: true,
       degradation_avoid_degraded: true,
-      degradation_auto_scan_enabled: false,
-      degradation_auto_scan_interval_min: 90,
-      degradation_scan_delay_sec: 12.0,
-      degradation_max_accounts_per_scan: 4,
+      degradation_scan_delay_sec: 8.0,
       modeldial_status_enabled: true,
-      modeldial_status_interval_min: 10
+      modeldial_status_interval_min: 10,
+      api_pool_auto_sync: true,
+      api_pool_remove_excluded: true,
+      api_pool_require_verified: false
     };
 
     let demoAccounts = [
@@ -319,9 +319,22 @@
       const selected = accounts.filter((a) => a.in_pool);
       const combined = selected.reduce((sum, a) => sum + (a.hourly_remaining || 0), 0);
       return {
-        app_version: "0.2.0",
+        app_version: "0.2.1",
         cockpit_connected: true,
         cockpit_error: null,
+        cockpit_mode: {
+          mode: "single_account",
+          api_takeover_active: false,
+          api_service_enabled: true,
+          api_service_port: 8989,
+          codex_model_provider: "openai",
+          codex_auth_mode: "chatgpt",
+          reason: "Codex 当前使用单账号切换模式（本地 API 服务后台开启于 :8989）",
+          api_members: [],
+          api_member_count: 0,
+          desired_member_count: selected.length,
+          in_sync: false
+        },
         codex_cli_found: true,
         codex_uri_registered: true,
         desktop_pids: [25636],
@@ -363,7 +376,6 @@
           round_total: 0,
           message: "",
           last_summary: null,
-          next_auto_scan_at: null,
           asset_ready: true,
           asset_model_count: 83,
           target_supported: true,
@@ -507,14 +519,22 @@
         demoLogs.push({ ts: Math.floor(Date.now() / 1000), level: "INFO", message: `[演示] 已触发账号 ${accountId || currentId} 指纹检测` });
         return { ok: true, data: buildSnapshot() };
       },
-      async scan_pool_degradation() {
-        demoLogs.push({ ts: Math.floor(Date.now() / 1000), level: "INFO", message: "[演示] 已启动号池错峰降智巡检" });
+      async scan_all_degradation() {
+        demoLogs.push({ ts: Math.floor(Date.now() / 1000), level: "INFO", message: "[演示] 已启动一键全部账号指纹测试" });
+        return { ok: true, data: buildSnapshot() };
+      },
+      async scan_untested_degradation() {
+        demoLogs.push({ ts: Math.floor(Date.now() / 1000), level: "INFO", message: "[演示] 已启动一键测试未测账号" });
         return { ok: true, data: buildSnapshot() };
       },
       async cancel_degradation_scan() {
         return { ok: true, data: buildSnapshot() };
       },
       async clear_degradation_cache() {
+        return { ok: true, data: buildSnapshot() };
+      },
+      async sync_api_pool_now() {
+        demoLogs.push({ ts: Math.floor(Date.now() / 1000), level: "INFO", message: "[演示] 已同步勾选且不降智账号到 Cockpit API 号池" });
         return { ok: true, data: buildSnapshot() };
       }
     };
@@ -745,6 +765,22 @@
         dText.textContent = "未启动";
         dText.title = "";
       }
+    }
+
+    const mDot = document.getElementById("footer-mode-dot");
+    const mText = document.getElementById("footer-mode-text");
+    const mRow = document.getElementById("footer-mode-row");
+    const cm = snap.cockpit_mode || {};
+    const isApiMode = cm.mode === "api_gateway";
+    if (mDot && mText) {
+      if (isApiMode) {
+        mDot.className = "status-dot dot-healthy";
+        mText.textContent = cm.api_service_port ? `API 网关 :${cm.api_service_port}` : "API 网关模式";
+      } else {
+        mDot.className = "status-dot dot-muted";
+        mText.textContent = "单账号模式";
+      }
+      if (mRow) mRow.title = cm.reason || "";
     }
   }
 
@@ -1068,22 +1104,37 @@
   function renderDegradationProgress(snap) {
     const deg = snap.degradation || {};
     const busy = Boolean(deg.busy);
+    const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
+    const usableInPool = accounts.filter(
+      (a) => a && a.in_pool && (a.hourly_remaining === null || a.hourly_remaining === undefined || Number(a.hourly_remaining) > 0)
+    );
+    const untestedCount = usableInPool.filter((a) => !(a.health && a.health.is_fresh)).length;
+    const allCount = usableInPool.length;
+    const canProbe = snap.cockpit_connected && snap.codex_cli_found && state.bridgeReady;
 
     const probeCurBtn = document.getElementById("btn-probe-current");
     if (probeCurBtn) {
-      probeCurBtn.disabled = busy || !snap.cockpit_connected || !snap.codex_cli_found || !state.bridgeReady || !snap.current_account_id;
+      probeCurBtn.disabled = busy || !canProbe || !snap.current_account_id;
     }
-    const scanPoolBtn = document.getElementById("btn-scan-pool");
-    const scanPoolLabel = document.getElementById("btn-scan-pool-label");
-    if (scanPoolBtn && scanPoolLabel) {
+
+    const untestedBtn = document.getElementById("btn-scan-untested");
+    const untestedLabel = document.getElementById("btn-scan-untested-label");
+    if (untestedBtn && untestedLabel) {
+      untestedBtn.disabled = busy || !canProbe || untestedCount === 0;
+      untestedLabel.textContent = untestedCount > 0 ? `一键测未测 (${untestedCount})` : "一键测未测";
+    }
+
+    const scanAllBtn = document.getElementById("btn-scan-all");
+    const scanAllLabel = document.getElementById("btn-scan-all-label");
+    if (scanAllBtn && scanAllLabel) {
       if (busy) {
-        scanPoolBtn.className = "btn btn-danger";
-        scanPoolLabel.textContent = "停止巡检";
-        scanPoolBtn.disabled = !state.bridgeReady;
+        scanAllBtn.className = "btn btn-danger";
+        scanAllLabel.textContent = "停止测试";
+        scanAllBtn.disabled = !state.bridgeReady;
       } else {
-        scanPoolBtn.className = "btn btn-secondary";
-        scanPoolLabel.textContent = "巡检降智";
-        scanPoolBtn.disabled = !snap.cockpit_connected || !snap.codex_cli_found || !state.bridgeReady;
+        scanAllBtn.className = "btn btn-secondary";
+        scanAllLabel.textContent = allCount > 0 ? `一键测全部 (${allCount})` : "一键测全部";
+        scanAllBtn.disabled = !canProbe || allCount === 0;
       }
     }
 
@@ -1094,10 +1145,8 @@
     const cancelBtn = document.getElementById("btn-cancel-scan");
     if (!bar || !textEl) return;
 
-    const hasNext = Boolean(deg.next_auto_scan_at);
     const hasSummary = Boolean(deg.last_summary);
-
-    if (!busy && !hasNext && !hasSummary) {
+    if (!busy && !hasSummary) {
       bar.classList.add("hidden");
       return;
     }
@@ -1108,18 +1157,11 @@
     if (cancelBtn) cancelBtn.classList.toggle("hidden", !busy);
 
     if (busy) {
-      textEl.textContent = deg.message || `正在执行指纹检测 (${deg.progress_done || 0}/${deg.progress_total || 1})…`;
+      textEl.textContent = deg.message || `正在执行指纹测试 (${deg.progress_done || 0}/${deg.progress_total || 1})…`;
       if (nextEl) nextEl.textContent = `目标对照：${deg.target_model || "gpt-6.3-astra"}`;
     } else {
-      textEl.textContent = hasSummary ? `上次指纹巡检：${deg.last_summary}` : "空闲定时降智巡检已开启";
-      if (nextEl) {
-        if (hasNext) {
-          const cd = formatCountdown(deg.next_auto_scan_at);
-          nextEl.textContent = cd ? `下次空闲巡检：${cd}后 (${formatClock(deg.next_auto_scan_at)})` : "等待空闲巡检窗口";
-        } else {
-          nextEl.textContent = "";
-        }
-      }
+      textEl.textContent = `上次批量测试：${deg.last_summary}`;
+      if (nextEl) nextEl.textContent = `对照模型：${deg.target_model || "gpt-6.3-astra"}`;
     }
   }
 
@@ -1130,10 +1172,40 @@
     const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
 
     const syncSubtitle = document.getElementById("pool-sync-subtitle");
+    const cm = snap.cockpit_mode || {};
+    const isApiMode = cm.mode === "api_gateway";
+    const modePill = document.getElementById("cockpit-mode-pill");
+    if (modePill) {
+      if (isApiMode) {
+        const syncedCount = cm.api_member_count ?? 0;
+        const desiredCount = cm.desired_member_count ?? 0;
+        modePill.textContent = `API 网关模式 · 池内 ${syncedCount}/${desiredCount}`;
+        modePill.className = `pill ${cm.in_sync ? "pill-healthy" : "pill-warning"}`;
+      } else {
+        modePill.textContent = "单账号切换模式";
+        modePill.className = "pill pill-neutral";
+      }
+      modePill.title = cm.reason || "";
+    }
+
+    const apiSyncBtn = document.getElementById("btn-sync-api-pool");
+    const apiSyncLabel = document.getElementById("btn-sync-api-pool-label");
+    if (apiSyncBtn && apiSyncLabel) {
+      const showApiBtn = Boolean(snap.cockpit_connected && (isApiMode || cm.api_service_enabled));
+      apiSyncBtn.classList.toggle("hidden", !showApiBtn);
+      apiSyncBtn.disabled = !state.bridgeReady || !snap.cockpit_connected;
+      apiSyncLabel.textContent = isApiMode
+        ? `同步 API 池 (${cm.api_member_count ?? 0}/${cm.desired_member_count ?? 0})`
+        : "同步 API 池";
+    }
+
     if (syncSubtitle) {
       const interval = Math.round(Number(config.cockpit_sync_interval_sec || 30));
       const lastText = snap.last_sync_at ? formatRelativePast(snap.last_sync_at) : "等待中";
-      syncSubtitle.textContent = `每 ${interval}s 自动同步本地缓存 · 零额外 API 请求 · 上次同步 ${lastText}`;
+      const apiNote = isApiMode
+        ? ` · ${cm.last_sync_summary || `API 池已自动维护 (${cm.api_member_count ?? 0} 个不降智号)`}`
+        : "";
+      syncSubtitle.textContent = `每 ${interval}s 自动同步本地缓存 · 上次同步 ${lastText}${apiNote}`;
     }
 
     const syncPill = document.getElementById("sync-status-pill");
@@ -1228,6 +1300,9 @@
     }
     if (isCurrent) {
       badges.push('<span class="pill pill-accent">当前账号</span>');
+    }
+    if (acc.in_api_pool) {
+      badges.push('<span class="pill pill-accent" title="已加入 Cockpit Tools 本地 API 网关账号池">API 池</span>');
     }
     if (!eligible && !isCurrent) {
       badges.push('<span class="pill pill-neutral" title="5h 或 7d 额度低于设定候选阈值">不满足阈值</span>');
@@ -1540,9 +1615,7 @@
     "cockpit_sync_interval_sec",
     "poll_interval_sec",
     "degradation_cache_ttl_min",
-    "degradation_scan_delay_sec",
-    "degradation_auto_scan_interval_min",
-    "degradation_max_accounts_per_scan"
+    "degradation_scan_delay_sec"
   ];
 
   const SETTINGS_BOOL_FIELDS = [
@@ -1553,8 +1626,10 @@
     "continue_all_interrupted_threads",
     "degradation_avoid_degraded",
     "degradation_check_after_switch",
-    "degradation_auto_scan_enabled",
-    "modeldial_status_enabled"
+    "modeldial_status_enabled",
+    "api_pool_auto_sync",
+    "api_pool_remove_excluded",
+    "api_pool_require_verified"
   ];
 
   function populateSettingsForm(cfg) {
@@ -1983,57 +2058,37 @@
     if (res.ok) {
       const snap = extractSnapshotFromResponse(res.data);
       if (snap) applySnapshot(snap);
-      showToast("正在停止巡检并恢复原绑定账号…", "info", 2800);
+      showToast("正在停止测试并恢复原绑定账号…", "info", 2800);
     } else {
-      showToast(res.error || "停止巡检失败", "error");
+      showToast(res.error || "停止测试失败", "error");
     }
   }
 
-  function openPoolScanModal() {
-    const cfg = (state.snapshot && state.snapshot.config) || {};
-    const defaultCap = Number(cfg.degradation_max_accounts_per_scan ?? 4);
-    const targetModel = cfg.degradation_target_model || "gpt-6.3-astra";
-    const delaySec = Number(cfg.degradation_scan_delay_sec ?? 12);
+  async function handleScanUntested() {
+    const res = await callApi("scan_untested_degradation");
+    if (res.ok) {
+      const snap = extractSnapshotFromResponse(res.data);
+      if (snap) applySnapshot(snap);
+      showToast("已开始一键测试所有未测账号（测完自动切回原号）", "success", 3200);
+    } else {
+      showToast(res.error || "无法启动未测账号测试", "warning", 4200);
+    }
+  }
 
-    openModal({
-      title: "巡检池内账号降智状态",
-      confirmText: "开始错峰巡检",
-      confirmClass: "btn-primary",
-      bodyHtml: `
-        <div class="modal-summary">
-          <div>对照模型：<strong class="mono">${escapeHtml(targetModel)}</strong> · 本地离线 MIT 指纹核</div>
-          <div style="font-size:12px;color:var(--text-secondary)">
-            优先检测当前号（零中断）；切测其他号时仅在 Codex 空闲下静默执行（不重启桌面端），每号间隔 ${escapeHtml(delaySec)}~${escapeHtml(delaySec + 8)}s，测完自动切回原号。
-          </div>
-        </div>
-        <label class="modal-check">
-          <input type="checkbox" id="modal-scan-only-expired" checked />
-          <span>
-            <span class="modal-check-title">仅巡检缓存已过期或待测账号（推荐）</span>
-            <span class="modal-check-desc">跳过有效期内已有结论的账号，节省额度并降低风控风险</span>
-          </span>
-        </label>
-        <label class="field">
-          <span class="field-label">本次最多巡检账号数（0 = 全部）</span>
-          <input type="number" id="modal-scan-max" class="input tabular" min="0" max="50" value="${escapeHtml(defaultCap)}" />
-          <span class="field-hint">手里账号较多时建议分批巡检（如每次 4~6 个），随时可点“停止巡检”</span>
-        </label>
-      `,
-      onConfirm: async (bodyEl) => {
-        const onlyExpired = Boolean(bodyEl.querySelector("#modal-scan-only-expired")?.checked);
-        const rawMax = Number(bodyEl.querySelector("#modal-scan-max")?.value ?? defaultCap);
-        const maxAccounts = Number.isFinite(rawMax) ? Math.max(0, Math.min(50, Math.round(rawMax))) : defaultCap;
-        const res = await callApi("scan_pool_degradation", onlyExpired, maxAccounts);
-        if (res.ok) {
-          const snap = extractSnapshotFromResponse(res.data);
-          if (snap) applySnapshot(snap);
-          showToast("已启动号池错峰降智巡检", "success", 2800);
-          return true;
-        }
-        showToast(res.error || "无法启动池内巡检", "warning", 4200);
-        return false;
-      }
-    });
+  async function handleScanAll() {
+    const busy = Boolean(state.snapshot && state.snapshot.degradation && state.snapshot.degradation.busy);
+    if (busy) {
+      await handleCancelDegradationScan();
+      return;
+    }
+    const res = await callApi("scan_all_degradation");
+    if (res.ok) {
+      const snap = extractSnapshotFromResponse(res.data);
+      if (snap) applySnapshot(snap);
+      showToast("已开始一键测试全部可用账号（测完自动切回原号）", "success", 3200);
+    } else {
+      showToast(res.error || "无法启动全部账号测试", "warning", 4200);
+    }
   }
 
   function openHealthDetailModal(accountId) {
@@ -2097,6 +2152,18 @@
         return true;
       }
     });
+  }
+
+  async function handleSyncApiPoolNow() {
+    const res = await callApi("sync_api_pool_now");
+    if (res.ok) {
+      const snap = extractSnapshotFromResponse(res.data);
+      if (snap) applySnapshot(snap);
+      const summary = snap && snap.cockpit_mode && snap.cockpit_mode.last_sync_summary;
+      showToast(summary || "已同步勾选且不降智账号到 Cockpit API 号池", "success", 3200);
+    } else {
+      showToast(res.error || "同步 Cockpit API 号池失败", "warning", 4200);
+    }
   }
 
   async function handleSaveSettings() {
@@ -2198,14 +2265,9 @@
     document.getElementById("btn-refresh-threads")?.addEventListener("click", handleSyncNow);
     document.getElementById("btn-refresh-modeldial")?.addEventListener("click", handleRefreshModelDial);
     document.getElementById("btn-probe-current")?.addEventListener("click", () => handleProbeAccount(null));
-    document.getElementById("btn-scan-pool")?.addEventListener("click", () => {
-      const busy = Boolean(state.snapshot && state.snapshot.degradation && state.snapshot.degradation.busy);
-      if (busy) {
-        handleCancelDegradationScan();
-      } else {
-        openPoolScanModal();
-      }
-    });
+    document.getElementById("btn-scan-untested")?.addEventListener("click", handleScanUntested);
+    document.getElementById("btn-scan-all")?.addEventListener("click", handleScanAll);
+    document.getElementById("btn-sync-api-pool")?.addEventListener("click", handleSyncApiPoolNow);
     document.getElementById("btn-cancel-scan")?.addEventListener("click", handleCancelDegradationScan);
     document.getElementById("btn-clear-health-cache")?.addEventListener("click", async () => {
       const res = await callApi("clear_degradation_cache", null);
