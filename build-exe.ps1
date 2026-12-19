@@ -9,12 +9,12 @@
 
 .EXAMPLE
     .\build-exe.ps1
-    .\build-exe.ps1 -Version "0.2.1" -Clean
+    .\build-exe.ps1 -Version "0.3.0" -Clean
 #>
 
 [CmdletBinding()]
 param(
-    [string]$Version = "0.2.1",
+    [string]$Version = "0.3.0",
     [switch]$Clean
 )
 
