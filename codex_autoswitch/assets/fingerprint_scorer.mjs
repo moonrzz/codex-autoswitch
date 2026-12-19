@@ -183,13 +183,15 @@ async function main() {
     });
   }
 
-  // Supplemental ModelTrace cross-check
+  // Supplemental ModelTrace cross-check (evaluated on the same replies; not an independent run)
   let supplementalTop1 = null;
   let supplementalCovered = false;
+  let supplementalTargetSupported = false;
   try {
     const secIds = new Set(
       (secondaryBank.models || []).map((m) => canonical(m.id))
     );
+    supplementalTargetSupported = secIds.has(targetCanon);
     supplementalCovered = primaryRanked.length > 0 && secIds.has(primaryRanked[0].model);
     const secInputs = outputs.map((o, i) => ({
       text: diagnostics[i].accepted ? String(o?.text || "") : "",
@@ -203,12 +205,70 @@ async function main() {
     supplementalTop1 = null;
   }
 
+  const usedOutputs = Number(shared.used_outputs || 0);
+  const decision =
+    shared.decision ||
+    (primaryRanked.length > 0 && usedOutputs === 3 ? "full" : "insufficient");
+  const wasmRerankApplied = Boolean(
+    rerankReady &&
+      rawDetector.rerank &&
+      decision === "full" &&
+      outputs.length === 3 &&
+      usedOutputs === 3 &&
+      primaryRanked.length > 0
+  );
+  const engineMode = wasmRerankApplied
+    ? "node_wasm"
+    : decision === "partial"
+      ? "node_partial"
+      : "node_base";
+
   const margin =
     primaryRanked.length >= 2 &&
     Number.isFinite(primaryRanked[0].score) &&
     Number.isFinite(primaryRanked[1].score)
       ? Math.round((primaryRanked[0].score - primaryRanked[1].score) * 1000) / 1000
       : null;
+
+  const fullIndex = primaryRanked.findIndex((r) => r.model === targetCanon);
+  const targetRank = fullIndex >= 0 ? fullIndex + 1 : null;
+  const top1Probability = primaryRanked[0]?.probability ?? null;
+  const targetProbability =
+    fullIndex >= 0 ? (primaryRanked[fullIndex]?.probability ?? null) : null;
+
+  let verdict = "insufficient";
+  let uncertainReason = null;
+  if (shared.decision === "not_model") {
+    verdict = "not_model";
+  } else if (primaryRanked.length === 0) {
+    verdict = "insufficient";
+  } else if (targetRank === 1) {
+    verdict = "match";
+  } else if (targetRank === 2 || targetRank === 3) {
+    verdict = "near";
+  } else {
+    const fullRerankCompleted =
+      decision === "full" &&
+      usedOutputs >= 3 &&
+      (!rawDetector.rerank || wasmRerankApplied);
+    const rankOutsideBoundary = targetRank === null || targetRank > 5;
+    const strongSeparation =
+      (margin !== null && margin >= 0.25) ||
+      (top1Probability !== null && top1Probability >= 0.65);
+
+    if (fullRerankCompleted && rankOutsideBoundary && strongSeparation) {
+      verdict = "mismatch";
+    } else {
+      verdict = "uncertain";
+      if (!fullRerankCompleted) {
+        uncertainReason = "partial_rounds";
+      } else if (!rankOutsideBoundary) {
+        uncertainReason = "borderline_rank";
+      } else {
+        uncertainReason = "low_separation";
+      }
+    }
+  }
 
   const followupReasons = [];
   if (!primaryRanked.length) {
@@ -218,49 +278,45 @@ async function main() {
       followupReasons.push("narrow-margin");
     }
     if (
+      supplementalTargetSupported &&
       supplementalCovered &&
       supplementalTop1 &&
       primaryRanked[0].model !== supplementalTop1
     ) {
       followupReasons.push("shared-reference-disagreement");
     }
-  }
-
-  const top3Ids = primaryRanked.slice(0, 3).map((r) => r.model);
-  const fullIndex = primaryRanked.findIndex((r) => r.model === targetCanon);
-  const targetRank = fullIndex >= 0 ? fullIndex + 1 : null;
-
-  let verdict = "insufficient";
-  if (shared.decision === "not_model") {
-    verdict = "not_model";
-  } else if (primaryRanked.length > 0) {
-    if (top3Ids[0] === targetCanon) {
-      verdict = "match";
-    } else if (top3Ids.includes(targetCanon)) {
-      verdict = "near";
-    } else {
-      verdict = "mismatch";
+    if (
+      decision === "partial" &&
+      (verdict !== "match" || margin === null || margin < marginBelow)
+    ) {
+      followupReasons.push("require-full-rerank");
     }
   }
 
   const result = {
     ok: true,
-    engine_mode: rerankReady ? "node_wasm" : "node_base",
-    decision: shared.decision || "unknown",
+    engine_mode: engineMode,
+    decision,
+    wasm_rerank_applied: wasmRerankApplied,
     verdict,
+    uncertain_reason: uncertainReason,
     target_model: targetModelRaw,
     target_canonical: targetCanon,
     target_supported: targetSupported,
     target_rank: targetRank,
+    top1_probability: top1Probability,
+    target_probability: targetProbability,
     predicted_model: primaryRanked[0]?.model || null,
     predicted_label: primaryRanked[0]?.label || null,
     predicted_family: primaryRanked[0]?.family || null,
     top_candidates: primaryRanked.slice(0, 5),
     supplemental_top1: supplementalTop1,
+    supplemental_target_supported: supplementalTargetSupported,
+    supplemental_same_reply: true,
     margin,
     followup_recommended: followupReasons.length > 0,
     followup_reasons: followupReasons,
-    used_outputs: Number(shared.used_outputs || 0),
+    used_outputs: usedOutputs,
     sequence_model_like: shared.sequence ? Boolean(shared.sequence.model_like) : null,
     diagnostics,
     reference_model_count: Array.isArray(primaryBank.models) ? primaryBank.models.length : 0,

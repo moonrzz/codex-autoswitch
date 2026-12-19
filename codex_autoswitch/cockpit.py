@@ -60,6 +60,17 @@ def _sanitize_text(text: str) -> str:
     return _EMAIL_RE.sub(lambda m: mask_email(m.group(0)), text)
 
 
+def is_real_account_id(account_id: Optional[str]) -> bool:
+    """Return True if `account_id` is a real account ID rather than an empty string
+    or a Cockpit internal placeholder (e.g. `__api_service__`, `__default__`)."""
+    if account_id is None:
+        return False
+    cleaned = str(account_id).strip()
+    if not cleaned or cleaned.startswith("__"):
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class QuotaWindow:
     remaining_percent: Optional[int]
@@ -498,6 +509,8 @@ class CockpitClient:
         )
 
     def switch_account(self, account_id: str, launch: bool = True) -> SwitchResult:
+        if not is_real_account_id(account_id):
+            raise CockpitError(f"Refusing to switch to pseudo account ID: {account_id!r}")
         args = ["account", "switch", "codex", account_id]
         if launch:
             args.append("--launch")

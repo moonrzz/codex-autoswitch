@@ -58,6 +58,7 @@ class AppConfig:
     degradation_enabled: bool = True
     degradation_target_model: str = "gpt-6.3-astra"
     degradation_reasoning_effort: str = "low"
+    degradation_probe_profile: str = "review"
     degradation_cache_ttl_min: int = 0
     degradation_check_after_switch: bool = True
     degradation_avoid_degraded: bool = True
@@ -115,6 +116,10 @@ class AppConfig:
         effort = str(self.degradation_reasoning_effort or "low").strip().lower()
         self.degradation_reasoning_effort = (
             effort if effort in ("low", "medium", "high", "xhigh", "default", "none") else "low"
+        )
+        probe_profile = str(self.degradation_probe_profile or "review").strip().lower()
+        self.degradation_probe_profile = (
+            probe_profile if probe_profile in ("review", "quick128") else "review"
         )
         self.degradation_cache_ttl_min = max(0, min(43200, int(self.degradation_cache_ttl_min)))
         self.degradation_check_after_switch = bool(self.degradation_check_after_switch)

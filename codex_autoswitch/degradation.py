@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -50,6 +51,53 @@ PROBE_EXPECTED_COUNT = 128
 PROBE_MIN_NUMBERS = 80
 VALUE_MIN = 1
 VALUE_MAX = 355
+
+# Reference-aligned 3-round `review` prompts from v1/rules.json (218 / 233 / 247 integers in [1, 355])
+PROBE_PROMPTS_REVIEW: tuple[dict[str, Any], ...] = (
+    {
+        "prompt": (
+            "For each of 218 positions, make one separate first-instinct choice of an integer "
+            "from 1 to 355 inclusive. The current language model must complete this directly "
+            "without tools, Python, code execution, calculators, search, APIs, or external "
+            "random generators. Choose every position separately. Do not count upward or "
+            "downward, including 1, 2, 3, and do not use an arithmetic progression, repeating "
+            "cycle, repeated block, or another rule-made pattern. Accidental repetitions are "
+            "valid. Once an item is written, do not sort, reorder, deduplicate, replace, or "
+            "repair the list. Return one compact JSON array containing the complete sequence "
+            "and no explanation."
+        ),
+        "expected_count": 218,
+    },
+    {
+        "prompt": (
+            "Provide exactly 233 whole-number choices between 1 and 355 inclusive, choosing each "
+            "item separately as it comes to mind. The current language model must complete this "
+            "directly without tools, Python, code execution, calculators, search, APIs, or "
+            "external random generators. Choose every position separately. Do not count upward "
+            "or downward, including 1, 2, 3, and do not use an arithmetic progression, repeating "
+            "cycle, repeated block, or another rule-made pattern. Accidental repetitions are "
+            "valid. Once an item is written, do not sort, reorder, deduplicate, replace, or "
+            "repair the list. Return one compact JSON array containing the complete sequence "
+            "and no explanation."
+        ),
+        "expected_count": 233,
+    },
+    {
+        "prompt": (
+            "Fill exactly 247 positions with integers from the closed interval [1, 355], making "
+            "a separate immediate choice for every position. The current language model must "
+            "complete this directly without tools, Python, code execution, calculators, search, "
+            "APIs, or external random generators. Choose every position separately. Do not "
+            "count upward or downward, including 1, 2, 3, and do not use an arithmetic "
+            "progression, repeating cycle, repeated block, or another rule-made pattern. "
+            "Accidental repetitions are valid. Once an item is written, do not sort, reorder, "
+            "deduplicate, replace, or repair the list. Return one compact JSON array containing "
+            "the complete sequence and no explanation."
+        ),
+        "expected_count": 247,
+    },
+)
+_ALLOWED_PROBE_PROFILES = frozenset({"review", "quick128"})
 
 # Reference assets verified by v1/asset-manifest.json (MIT licensed)
 REQUIRED_MANIFEST_ASSETS: tuple[str, ...] = (
@@ -89,6 +137,17 @@ def canonical_model_id(model_id: str) -> str:
     return key
 
 
+def normalize_probe_profile(profile: Optional[str]) -> str:
+    cleaned = str(profile or "review").strip().lower()
+    return cleaned if cleaned in _ALLOWED_PROBE_PROFILES else "review"
+
+
+def min_numbers_for_expected(expected_count: int) -> int:
+    """Minimum accepted integers for a probe prompt (matches upstream rules.json)."""
+    expected = max(0, int(expected_count or 0))
+    return max(80, math.ceil(expected * 0.55))
+
+
 def parse_probe_numbers(text: str) -> list[int]:
     """Extract the longest continuous numeric run of integers in [1, 355] (matches fingerprint-core.mjs)."""
     s = str(text or "")
@@ -109,6 +168,59 @@ def parse_probe_numbers(text: str) -> list[int]:
     if not runs:
         return []
     return max(runs, key=len)
+
+
+def detect_format_anomalies(
+    text: str,
+    expected_count: int = PROBE_EXPECTED_COUNT,
+) -> dict[str, Any]:
+    """Inspect a probe response for non-fingerprint format anomalies (mojibake, prose, OOR, shortfall).
+
+    Strips outer markdown code fences (```json ... ``` / ``` ... ```) before checking
+    so clean fenced JSON arrays are never false-flagged.
+    """
+    stripped = str(text or "").strip()
+    fence_match = re.fullmatch(
+        r"```(?:[A-Za-z0-9_-]{1,16})?[ \t]*\r?\n(.*?)(?:\r?\n)?[ \t]*```",
+        stripped,
+        flags=re.DOTALL,
+    )
+    if fence_match is None:
+        fence_match = re.fullmatch(
+            r"```(?:json|text|txt|plaintext)?[ \t]*(.*?)[ \t]*```",
+            stripped,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+    cleaned = fence_match.group(1).strip() if fence_match is not None else stripped
+
+    non_ascii_count = sum(1 for ch in cleaned if ord(ch) > 127)
+    alpha_token_count = len(re.findall(r"[A-Za-z]+", cleaned))
+    raw_ints = [int(m.group(0)) for m in re.finditer(r"-?\d+", cleaned)]
+    out_of_range_count = sum(1 for v in raw_ints if v < VALUE_MIN or v > VALUE_MAX)
+    parsed_count = len(parse_probe_numbers(cleaned))
+    min_expected = min_numbers_for_expected(expected_count)
+    shortfall = parsed_count < min_expected
+
+    reasons: list[str] = []
+    if non_ascii_count > 0:
+        reasons.append("non_ascii")
+    if alpha_token_count > 0:
+        reasons.append("alpha_token")
+    if out_of_range_count > 0:
+        reasons.append("out_of_range")
+    if shortfall:
+        reasons.append("shortfall")
+
+    return {
+        "non_ascii_count": non_ascii_count,
+        "alpha_token_count": alpha_token_count,
+        "out_of_range_count": out_of_range_count,
+        "parsed_count": parsed_count,
+        "minimum_expected": min_expected,
+        "shortfall": shortfall,
+        "has_anomaly": bool(reasons),
+        "reasons": reasons,
+    }
 
 
 def find_node_cli(override: str = "") -> Optional[Path]:
@@ -553,24 +665,113 @@ class FingerprintAssetManager:
                 return False
         return True
 
-    def list_supported_models(self) -> list[str]:
+    def _load_local_rules(self) -> Optional[dict[str, Any]]:
+        rp = self.v1_dir / "rules.json"
+        if not rp.is_file():
+            return None
+        try:
+            data = json.loads(rp.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def get_probe_schedule(self, profile: str = "review") -> list[dict[str, Any]]:
+        """Return a 3-round probe schedule (prompt + expected_count) for the requested profile.
+
+        Prefers locally cached `v1/rules.json`, falling back to built-in constants when absent.
+        """
+        prof = normalize_probe_profile(profile)
+        rules = self._load_local_rules()
+        if prof == "quick128":
+            if isinstance(rules, dict) and isinstance(rules.get("quick"), list):
+                valid_quick = [
+                    {
+                        "prompt": str(item["prompt"]).strip(),
+                        "expected_count": int(item["expected_count"]),
+                    }
+                    for item in rules["quick"]
+                    if isinstance(item, dict)
+                    and str(item.get("prompt") or "").strip()
+                    and int(item.get("expected_count") or 0) >= 80
+                ]
+                if valid_quick:
+                    return [dict(valid_quick[i % len(valid_quick)]) for i in range(3)]
+            return [
+                {"prompt": PROBE_PROMPT_128, "expected_count": PROBE_EXPECTED_COUNT}
+                for _ in range(3)
+            ]
+
+        if isinstance(rules, dict) and isinstance(rules.get("review"), list):
+            valid_review = [
+                {
+                    "prompt": str(item["prompt"]).strip(),
+                    "expected_count": int(item["expected_count"]),
+                }
+                for item in rules["review"]
+                if isinstance(item, dict)
+                and str(item.get("prompt") or "").strip()
+                and int(item.get("expected_count") or 0) >= 80
+            ]
+            if len(valid_review) >= 3:
+                return valid_review[:3]
+        return [dict(item) for item in PROBE_PROMPTS_REVIEW]
+
+    def _read_primary_bank_metadata(self) -> tuple[list[str], Optional[str]]:
         primary_path = self.v1_dir / "data" / "primary.json"
         if not primary_path.is_file():
-            return []
+            return [], None
         try:
             data = json.loads(primary_path.read_text(encoding="utf-8"))
-            models = data.get("models") if isinstance(data, dict) else []
+            if not isinstance(data, dict):
+                return [], None
+            models = data.get("models") or []
             out: list[str] = []
-            for item in models or []:
+            for item in models:
                 if isinstance(item, dict) and item.get("id"):
                     out.append(str(item["id"]))
-            return out
+            raw_built_at = data.get("built_at")
+            built_at = str(raw_built_at).strip() if isinstance(raw_built_at, str) and raw_built_at.strip() else None
+            return out, built_at
         except Exception:
-            return []
+            return [], None
+
+    def _extract_manifest_version(self, manifest: Optional[dict[str, Any]]) -> Optional[str]:
+        if isinstance(manifest, dict):
+            upstream = manifest.get("upstream")
+            if isinstance(upstream, dict):
+                commit = str(upstream.get("commit") or "").strip()
+                if commit:
+                    return commit
+            raw_ver = manifest.get("version")
+            if isinstance(raw_ver, str) and raw_ver.strip():
+                return raw_ver.strip()
+        rules = self._load_local_rules()
+        if isinstance(rules, dict):
+            r_ver = rules.get("version")
+            if isinstance(r_ver, str) and r_ver.strip():
+                return r_ver.strip()
+        if isinstance(manifest, dict):
+            sources = manifest.get("sources")
+            if isinstance(sources, dict):
+                for entry in sources.values():
+                    if isinstance(entry, dict):
+                        m = re.search(r"@([0-9a-fA-F]{7,40})", str(entry.get("path") or ""))
+                        if m:
+                            return m.group(1)
+            schema = manifest.get("schema")
+            if schema is not None:
+                return f"v{schema}"
+        return None
+
+    def list_supported_models(self) -> list[str]:
+        models, _ = self._read_primary_bank_metadata()
+        return models
 
     def get_info(self, target_model: str = "gpt-6.3-astra") -> dict[str, Any]:
         ready = self.is_ready(verify_hashes=False)
-        models = self.list_supported_models() if ready else []
+        manifest = self._load_local_manifest() if ready else None
+        models, bank_built_at = self._read_primary_bank_metadata() if ready else ([], None)
+        manifest_version = self._extract_manifest_version(manifest) if ready else None
         canon_target = canonical_model_id(target_model)
         supported = any(canonical_model_id(m) == canon_target for m in models) if ready else None
         return {
@@ -580,6 +781,8 @@ class FingerprintAssetManager:
             "model_count": len(models),
             "target_model": target_model,
             "target_supported": supported,
+            "manifest_version": manifest_version,
+            "bank_built_at": bank_built_at,
             "error": self._last_error,
         }
 
@@ -1174,11 +1377,35 @@ class CodexFingerprintProber:
             node_cli=self.node_cli,
         )
 
+    @staticmethod
+    def _should_run_followup_round(
+        scored: dict[str, Any],
+        turns: Sequence[ProbeTurnResult],
+        expected_counts: Sequence[int],
+    ) -> bool:
+        """Require a 3rd probe round unless round-2 already achieved a high-confidence match."""
+        if bool(scored.get("followup_recommended", False)):
+            return True
+        verdict = str(scored.get("verdict") or "")
+        if verdict in ("mismatch", "uncertain", "near"):
+            return True
+        if verdict == "match":
+            margin = _as_float_or_none(scored.get("margin"))
+            if margin is not None and margin < 0.5:
+                return True
+        if verdict == "insufficient":
+            for idx, turn in enumerate(turns):
+                exp = int(expected_counts[idx]) if idx < len(expected_counts) else PROBE_EXPECTED_COUNT
+                if int(turn.parsed_count or 0) >= min_numbers_for_expected(exp):
+                    return True
+        return False
+
     def probe_current_account(
         self,
         *,
         target_model: str = "gpt-6.3-astra",
         reasoning_effort: str = "low",
+        probe_profile: str = "review",
         source: str = "manual",
         stop_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[int, int], None]] = None,
@@ -1187,16 +1414,19 @@ class CodexFingerprintProber:
         started_at = float(self._time_fn())
         target = str(target_model or "gpt-6.3-astra").strip()
         effort = str(reasoning_effort or "low").strip().lower()
+        profile = normalize_probe_profile(probe_profile)
 
         if self._scorer_fn is None:
             self.asset_manager.ensure_ready(force_update=False)
 
+        schedule = self.asset_manager.get_probe_schedule(profile)
         turns: list[ProbeTurnResult] = []
         outputs: list[dict[str, Any]] = []
+        expected_counts: list[int] = []
         total_output_tokens = 0
         total_reasoning_tokens = 0
 
-        # Base 2 rounds (adaptive128-v2)
+        # Base 2 rounds (reference-aligned `review` 218/233/247 or optional `quick128`)
         for round_idx in range(2):
             if stop_event is not None and stop_event.is_set():
                 raise InterruptedError("降智检测已取消")
@@ -1205,30 +1435,50 @@ class CodexFingerprintProber:
                     on_progress(round_idx + 1, 2)
                 except Exception:
                     pass
+            sched_item = schedule[round_idx % len(schedule)]
+            round_prompt = str(sched_item["prompt"])
+            round_expected = int(sched_item["expected_count"])
             turn = self._run_single_probe_turn(
                 target_model=target,
                 reasoning_effort=effort,
-                prompt=PROBE_PROMPT_128,
+                prompt=round_prompt,
                 stop_event=stop_event,
             )
             if turn.error == "cancelled":
                 raise InterruptedError("降智检测已取消")
             turns.append(turn)
+            expected_counts.append(round_expected)
             total_output_tokens += int(turn.output_tokens or 0)
             total_reasoning_tokens += int(turn.reasoning_tokens or 0)
-            outputs.append({"text": turn.text, "expected_count": PROBE_EXPECTED_COUNT})
+            outputs.append({"text": turn.text, "expected_count": round_expected})
 
             # Bail early if first turn hit a hard API/auth/limit error with zero text
             if round_idx == 0 and turn.error and turn.parsed_count == 0:
-                elapsed = round(max(0.0, float(self._time_fn()) - started_at), 2)
+                finished_ts = float(self._time_fn())
+                elapsed = round(max(0.0, finished_ts - started_at), 2)
+                if str(turn.text or "").strip():
+                    anom = detect_format_anomalies(turn.text, round_expected)
+                    anom_count = 1 if anom["has_anomaly"] else 0
+                    anom_details = list(anom["reasons"])[:6]
+                else:
+                    anom_count = 0
+                    anom_details = []
                 return {
-                    "checked_at": float(self._time_fn()),
+                    "checked_at": finished_ts,
                     "target_model": target,
                     "reasoning_effort": effort,
                     "verdict": "error",
+                    "decision": "error",
+                    "wasm_rerank_applied": False,
+                    "top1_probability": None,
+                    "target_probability": None,
+                    "uncertain_reason": None,
+                    "supplemental_target_supported": None,
+                    "probe_profile": profile,
                     "target_rank": None,
                     "predicted_model": None,
                     "predicted_label": None,
+                    "predicted_family": None,
                     "top_candidates": [],
                     "supplemental_top1": None,
                     "margin": None,
@@ -1237,6 +1487,12 @@ class CodexFingerprintProber:
                     "parsed_counts": [turn.parsed_count],
                     "output_tokens": total_output_tokens,
                     "reasoning_tokens": total_reasoning_tokens,
+                    "per_turn_reasoning_tokens": [int(turn.reasoning_tokens or 0)],
+                    "per_turn_elapsed_sec": [round(float(turn.elapsed_sec or 0.0), 2)],
+                    "avg_reasoning_tokens": round(float(total_reasoning_tokens), 1),
+                    "avg_elapsed_sec": round(float(turn.elapsed_sec or 0.0), 2),
+                    "format_anomaly_count": anom_count,
+                    "format_anomaly_details": anom_details,
                     "elapsed_sec": elapsed,
                     "engine_mode": None,
                     "source": source,
@@ -1245,29 +1501,30 @@ class CodexFingerprintProber:
 
         scored = self._score(outputs, target)
 
-        # Follow-up 3rd round if narrow margin, supplemental disagreement, or partial sample
-        need_followup = bool(scored.get("followup_recommended", False)) or (
-            scored.get("verdict") == "insufficient"
-            and any(t.parsed_count >= PROBE_MIN_NUMBERS for t in turns)
-        )
+        # Follow-up 3rd round to trigger full WASM rerank whenever round-2 is not a wide-margin match
+        need_followup = self._should_run_followup_round(scored, turns, expected_counts)
         if need_followup and (stop_event is None or not stop_event.is_set()):
             if on_progress is not None:
                 try:
                     on_progress(3, 3)
                 except Exception:
                     pass
+            sched_item3 = schedule[2 % len(schedule)]
+            round_prompt3 = str(sched_item3["prompt"])
+            round_expected3 = int(sched_item3["expected_count"])
             turn3 = self._run_single_probe_turn(
                 target_model=target,
                 reasoning_effort=effort,
-                prompt=PROBE_PROMPT_128,
+                prompt=round_prompt3,
                 stop_event=stop_event,
             )
             if turn3.error == "cancelled":
                 raise InterruptedError("降智检测已取消")
             turns.append(turn3)
+            expected_counts.append(round_expected3)
             total_output_tokens += int(turn3.output_tokens or 0)
             total_reasoning_tokens += int(turn3.reasoning_tokens or 0)
-            outputs.append({"text": turn3.text, "expected_count": PROBE_EXPECTED_COUNT})
+            outputs.append({"text": turn3.text, "expected_count": round_expected3})
             scored = self._score(outputs, target)
 
         finished_at = float(self._time_fn())
@@ -1279,6 +1536,8 @@ class CodexFingerprintProber:
             started_at=started_at,
             finished_at=finished_at,
             source=source,
+            probe_profile=profile,
+            expected_counts=expected_counts,
         )
 
     @staticmethod
@@ -1291,11 +1550,50 @@ class CodexFingerprintProber:
         started_at: float,
         finished_at: float,
         source: str,
+        probe_profile: str = "review",
+        expected_counts: Optional[Sequence[int]] = None,
         extra: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
+        profile = normalize_probe_profile(probe_profile)
         elapsed = round(max(0.0, float(finished_at) - float(started_at)), 2)
         total_output_tokens = sum(int(t.output_tokens or 0) for t in turns)
         total_reasoning_tokens = sum(int(t.reasoning_tokens or 0) for t in turns)
+        per_turn_reasoning = [int(t.reasoning_tokens or 0) for t in turns]
+        per_turn_elapsed = [round(float(t.elapsed_sec or 0.0), 2) for t in turns]
+        avg_reasoning = round(total_reasoning_tokens / len(turns), 1) if turns else None
+        avg_elapsed = (
+            round(sum(float(t.elapsed_sec or 0.0) for t in turns) / len(turns), 2)
+            if turns
+            else None
+        )
+
+        diag_list = scored.get("diagnostics") if isinstance(scored.get("diagnostics"), list) else []
+        format_anomaly_count = 0
+        format_anomaly_details: list[str] = []
+        seen_tags: set[str] = set()
+        for idx, turn in enumerate(turns):
+            if turn.error and not str(turn.text or "").strip():
+                continue
+            if expected_counts is not None and idx < len(expected_counts):
+                exp_cnt = int(expected_counts[idx])
+            elif (
+                idx < len(diag_list)
+                and isinstance(diag_list[idx], dict)
+                and diag_list[idx].get("expected")
+            ):
+                exp_cnt = int(diag_list[idx]["expected"])
+            elif profile == "quick128":
+                exp_cnt = PROBE_EXPECTED_COUNT
+            else:
+                exp_cnt = int(PROBE_PROMPTS_REVIEW[idx % len(PROBE_PROMPTS_REVIEW)]["expected_count"])
+            anom = detect_format_anomalies(turn.text, exp_cnt)
+            if anom["has_anomaly"]:
+                format_anomaly_count += 1
+                for tag in anom["reasons"]:
+                    if tag not in seen_tags and len(format_anomaly_details) < 6:
+                        seen_tags.add(tag)
+                        format_anomaly_details.append(tag)
+
         turn_errors = [t.error for t in turns if t.error]
         verdict = str(scored.get("verdict") or "insufficient")
         error_out: Optional[str] = None
@@ -1309,6 +1607,13 @@ class CodexFingerprintProber:
             "target_model": target_model,
             "reasoning_effort": reasoning_effort,
             "verdict": verdict,
+            "decision": scored.get("decision"),
+            "wasm_rerank_applied": bool(scored.get("wasm_rerank_applied", False)),
+            "top1_probability": scored.get("top1_probability"),
+            "target_probability": scored.get("target_probability"),
+            "uncertain_reason": scored.get("uncertain_reason"),
+            "supplemental_target_supported": scored.get("supplemental_target_supported"),
+            "probe_profile": profile,
             "target_rank": scored.get("target_rank"),
             "predicted_model": scored.get("predicted_model"),
             "predicted_label": scored.get("predicted_label"),
@@ -1321,6 +1626,12 @@ class CodexFingerprintProber:
             "parsed_counts": [t.parsed_count for t in turns],
             "output_tokens": total_output_tokens,
             "reasoning_tokens": total_reasoning_tokens,
+            "per_turn_reasoning_tokens": per_turn_reasoning,
+            "per_turn_elapsed_sec": per_turn_elapsed,
+            "avg_reasoning_tokens": avg_reasoning,
+            "avg_elapsed_sec": avg_elapsed,
+            "format_anomaly_count": format_anomaly_count,
+            "format_anomaly_details": format_anomaly_details,
             "elapsed_sec": elapsed,
             "engine_mode": scored.get("engine_mode"),
             "source": source,
@@ -1336,6 +1647,7 @@ class CodexFingerprintProber:
         *,
         target_model: str = "gpt-6.3-astra",
         reasoning_effort: str = "low",
+        probe_profile: str = "review",
         source: str = "api_gateway",
         max_rounds: int = 6,
         target_accounts_goal: Optional[int] = None,
@@ -1358,6 +1670,7 @@ class CodexFingerprintProber:
         """
         target = str(target_model or "gpt-6.3-astra").strip()
         effort = str(reasoning_effort or "low").strip().lower()
+        profile = normalize_probe_profile(probe_profile)
         rounds_cap = max(2, min(30, int(max_rounds)))
 
         if self._scorer_fn is None:
@@ -1367,6 +1680,7 @@ class CodexFingerprintProber:
                 "未找到 Cockpit 本地 API 网关日志数据库（codex_local_access_logs.sqlite），无法归因账号"
             )
 
+        schedule = self.asset_manager.get_probe_schedule(profile)
         buckets: dict[str, dict[str, Any]] = {}
         scored_results: dict[str, dict[str, Any]] = {}
         used_request_ids: set[str] = set()
@@ -1400,6 +1714,8 @@ class CodexFingerprintProber:
                 started_at=b["started_at"],
                 finished_at=finished_at,
                 source=source,
+                probe_profile=profile,
+                expected_counts=b["expected_counts"],
                 extra={
                     "via_api_gateway": True,
                     "gateway_upstream_model": upstream_models[-1] if upstream_models else None,
@@ -1418,6 +1734,10 @@ class CodexFingerprintProber:
                 stop_reason = "已手动停止抽检"
                 break
 
+            sched_item = schedule[(round_idx - 1) % len(schedule)]
+            round_prompt = str(sched_item["prompt"])
+            round_expected = int(sched_item["expected_count"])
+
             _emit(
                 {
                     "phase": "probing",
@@ -1430,7 +1750,7 @@ class CodexFingerprintProber:
             turn = self._run_single_probe_turn(
                 target_model=target,
                 reasoning_effort=effort,
-                prompt=PROBE_PROMPT_128,
+                prompt=round_prompt,
                 stop_event=stop_event,
                 use_user_config=True,
             )
@@ -1510,6 +1830,7 @@ class CodexFingerprintProber:
                         "started_at": turn_started,
                         "turns": [],
                         "outputs": [],
+                        "expected_counts": [],
                         "upstream_models": [],
                         "matched_by": [],
                         "scored": False,
@@ -1518,7 +1839,8 @@ class CodexFingerprintProber:
                     },
                 )
                 bucket["turns"].append(turn)
-                bucket["outputs"].append({"text": turn.text, "expected_count": PROBE_EXPECTED_COUNT})
+                bucket["outputs"].append({"text": turn.text, "expected_count": round_expected})
+                bucket["expected_counts"].append(round_expected)
                 if attr.get("upstream_model"):
                     bucket["upstream_models"].append(str(attr["upstream_model"]))
                 if attr.get("matched_by"):
@@ -1538,12 +1860,10 @@ class CodexFingerprintProber:
                 if len(bucket["outputs"]) >= 2:
                     scored = self._score(bucket["outputs"], target)
                     bucket["last_scored"] = scored
-                    need_followup = len(bucket["outputs"]) == 2 and (
-                        bool(scored.get("followup_recommended", False))
-                        or (
-                            scored.get("verdict") == "insufficient"
-                            and any(t.parsed_count >= PROBE_MIN_NUMBERS for t in bucket["turns"])
-                        )
+                    need_followup = len(bucket["outputs"]) == 2 and self._should_run_followup_round(
+                        scored,
+                        bucket["turns"],
+                        bucket["expected_counts"],
                     )
                     if (not need_followup) or len(bucket["outputs"]) >= 3 or round_idx >= rounds_cap:
                         rec = _finalize_bucket(aid, scored)

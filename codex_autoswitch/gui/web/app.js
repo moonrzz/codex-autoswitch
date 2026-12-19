@@ -205,7 +205,8 @@
       degradation_enabled: true,
       degradation_target_model: "gpt-6.3-astra",
       degradation_reasoning_effort: "low",
-      degradation_cache_ttl_min: 1440,
+      degradation_probe_profile: "review",
+      degradation_cache_ttl_min: 0,
       degradation_check_after_switch: true,
       degradation_avoid_degraded: true,
       degradation_scan_delay_sec: 8.0,
@@ -409,7 +410,7 @@
           asset_ready: true,
           asset_model_count: 83,
           target_supported: true,
-          counts: { healthy: 1, near: 0, degraded: 0, unchecked: 3 }
+          counts: { healthy: 1, near: 0, uncertain: 0, degraded: 0, unchecked: 3 }
         },
         accounts,
         threads: [
@@ -1125,9 +1126,10 @@
       const modelShort = String(deg.target_model || "gpt-6.3-astra").replace(/^gpt-/i, "");
       const h = counts.healthy || 0;
       const n = counts.near || 0;
+      const uc = counts.uncertain || 0;
       const d = counts.degraded || 0;
       const u = counts.unchecked || 0;
-      localEl.innerHTML = `本机 ${escapeHtml(modelShort)}：<span style="color:var(--healthy);font-weight:600">满血 ${h}</span>${n ? ` · <span style="color:var(--warning);font-weight:600">相近 ${n}</span>` : ""}${d ? ` · <span style="color:var(--critical);font-weight:700">疑似降智 ${d}</span>` : ""} · 待测 ${u}`;
+      localEl.innerHTML = `本机 ${escapeHtml(modelShort)}：<span style="color:var(--healthy);font-weight:600">满血 ${h}</span>${n ? ` · <span style="color:var(--warning);font-weight:600">相近 ${n}</span>` : ""}${uc ? ` · <span style="color:var(--warning);font-weight:600">待复核 ${uc}</span>` : ""}${d ? ` · <span style="color:var(--critical);font-weight:700">疑似降智 ${d}</span>` : ""} · 待测 ${u}`;
     }
 
     renderModelDialChart(md);
@@ -1624,27 +1626,34 @@
     const isDegradedFresh = Boolean(h.is_degraded);
     const verdict = h.verdict || "unchecked";
 
+    const anomalyCount = Number(h.format_anomaly_count || 0);
+    const anomalyHint = anomalyCount > 0 ? `；检测到 ${anomalyCount} 轮输出格式异常` : "";
+
     if (isProbingThis) {
       badges.push('<span class="pill pill-accent"><span class="spinner-xs"></span> 指纹检测中…</span>');
     } else if (verdict === "match") {
       const staleNote = h.is_fresh ? "" : " (过期)";
       const modelShort = String(h.target_model || "6.3-astra").replace(/^gpt-/i, "");
       badges.push(
-        `<button type="button" class="pill pill-healthy health-pill-btn ${h.is_fresh ? "" : "is-stale"}" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="点击查看指纹详情（检测于 ${escapeHtml(formatRelativePast(h.checked_at))}）">满血 ${escapeHtml(modelShort)}${staleNote}</button>`
+        `<button type="button" class="pill pill-healthy health-pill-btn ${h.is_fresh ? "" : "is-stale"}" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="点击查看指纹详情（检测于 ${escapeHtml(formatRelativePast(h.checked_at))}${escapeHtml(anomalyHint)}）">满血 ${escapeHtml(modelShort)}${staleNote}</button>`
       );
     } else if (verdict === "near") {
       const rankTxt = h.target_rank ? `#${h.target_rank}` : "Top3";
       badges.push(
-        `<button type="button" class="pill pill-warning health-pill-btn ${h.is_fresh ? "" : "is-stale"}" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="目标模型位列 ${rankTxt}，点击查看详情">相近 (${rankTxt})${h.is_fresh ? "" : " 过期"}</button>`
+        `<button type="button" class="pill pill-warning health-pill-btn ${h.is_fresh ? "" : "is-stale"}" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="目标模型位列 ${rankTxt}，点击查看详情${escapeHtml(anomalyHint)}">相近 (${rankTxt})${h.is_fresh ? "" : " 过期"}</button>`
+      );
+    } else if (verdict === "uncertain") {
+      badges.push(
+        `<button type="button" class="pill pill-warning health-pill-btn ${h.is_fresh ? "" : "is-stale"}" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="未达高置信度降智阈值（边界排名/分差较窄/样本不足），暂不自动降权或移出 API 池，点击查看详情或复测${escapeHtml(anomalyHint)}">边界待复核${h.is_fresh ? "" : " (过期)"}</button>`
       );
     } else if (verdict === "mismatch") {
       const hit = h.predicted_label || h.predicted_model || "其他模型";
       badges.push(
-        `<button type="button" class="pill pill-critical health-pill-btn ${h.is_fresh ? "" : "is-stale"}" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="未命中目标模型前 3，选号时将自动降权避让；点击查看指纹详情">疑似降智 · ${escapeHtml(hit)}${h.is_fresh ? "" : " (过期)"}</button>`
+        `<button type="button" class="pill pill-critical health-pill-btn ${h.is_fresh ? "" : "is-stale"}" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="3 轮 WASM 精排确认未命中目标模型（排名 > #5 且分差达标），选号将自动降权避让；点击查看指纹详情${escapeHtml(anomalyHint)}">疑似降智 · ${escapeHtml(hit)}${h.is_fresh ? "" : " (过期)"}</button>`
       );
     } else if (verdict === "not_model" || verdict === "insufficient" || verdict === "error") {
       badges.push(
-        `<button type="button" class="pill pill-neutral health-pill-btn" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="${escapeHtml(h.error || "检测未得出结论，点击查看详情")}">指纹异常</button>`
+        `<button type="button" class="pill pill-neutral health-pill-btn" data-action="inspect-health" data-account-id="${escapeHtml(id)}" title="${escapeHtml((h.error || "检测未得出结论，点击查看详情") + anomalyHint)}">指纹异常</button>`
       );
     }
 
@@ -1954,6 +1963,11 @@
     const degEffortInput = form.elements.namedItem("degradation_reasoning_effort");
     if (degEffortInput) degEffortInput.value = cfg.degradation_reasoning_effort ?? "low";
 
+    const degProfileInput = form.elements.namedItem("degradation_probe_profile");
+    if (degProfileInput) {
+      degProfileInput.value = cfg.degradation_probe_profile === "quick128" ? "quick128" : "review";
+    }
+
     const proactiveInput = form.elements.namedItem("proactive_switch_only_percent");
     if (proactiveInput) {
       proactiveInput.value = cfg.proactive_switch_only_percent === null || cfg.proactive_switch_only_percent === undefined
@@ -2020,6 +2034,11 @@
     const degEffortInput = form.elements.namedItem("degradation_reasoning_effort");
     if (degEffortInput) {
       payload.degradation_reasoning_effort = degEffortInput.value || "low";
+    }
+
+    const degProfileInput = form.elements.namedItem("degradation_probe_profile");
+    if (degProfileInput) {
+      payload.degradation_probe_profile = degProfileInput.value === "quick128" ? "quick128" : "review";
     }
 
     const proactiveInput = form.elements.namedItem("proactive_switch_only_percent");
@@ -2425,7 +2444,8 @@
     const verdictLabels = {
       match: ["满血命中", "pill-healthy"],
       near: ["相近 (Top 3)", "pill-warning"],
-      mismatch: ["疑似降智（未进前 3）", "pill-critical"],
+      uncertain: ["边界待复核（暂不踢池）", "pill-warning"],
+      mismatch: ["疑似降智（3 轮精排确认）", "pill-critical"],
       not_model: ["序列不像模型直出", "pill-warning"],
       insufficient: ["有效数字不足", "pill-neutral"],
       error: ["检测失败", "pill-critical"],
@@ -2452,6 +2472,93 @@
       ? `<div class="tabular" style="font-size:11.5px;color:var(--accent)">检测途径：API 网关无干扰抽检 · 只读日志归因${h.gateway_upstream_model ? ` · 上游模型 <span class="mono">${escapeHtml(h.gateway_upstream_model)}</span>` : ""}</div>`
       : "";
 
+    let engineLabel = "--";
+    if (h.wasm_rerank_applied) {
+      engineLabel = "Node WASM 3 轮精排";
+    } else if (h.decision === "partial") {
+      engineLabel = "2 轮粗排（未触发 WASM 精排）";
+    } else if (h.engine_mode) {
+      engineLabel = String(h.engine_mode);
+    }
+    const profileLabel = h.probe_profile === "quick128" ? "快速 128" : "标准 218/233/247";
+    const top1ProbNum = h.top1_probability !== null && h.top1_probability !== undefined && Number.isFinite(Number(h.top1_probability))
+      ? Number(h.top1_probability)
+      : null;
+    const engineMetaParts = [`打分引擎：${engineLabel}`, `探针档位：${profileLabel}`];
+    if (top1ProbNum !== null) {
+      engineMetaParts.push(`Top1 闭集概率 ${(top1ProbNum * 100).toFixed(1)}%`);
+    }
+    const engineMetaHtml = (h.verdict && h.verdict !== "unchecked")
+      ? `<div class="tabular" style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(engineMetaParts.join(" · "))}</div>`
+      : "";
+
+    const scoreMetaParts = [];
+    if (h.margin !== null && h.margin !== undefined) {
+      scoreMetaParts.push(`Top1-Top2 分差：${h.margin}`);
+    }
+    if (h.supplemental_top1) {
+      const supNote = `（同回复参考${h.supplemental_target_supported === false ? " · 未收录当前目标模型" : ""}）`;
+      scoreMetaParts.push(`ModelTrace 辅检：${h.supplemental_top1}${supNote}`);
+    }
+    const scoreMetaHtml = scoreMetaParts.length
+      ? `<div class="tabular" style="font-size:11.5px;color:var(--text-muted)">${escapeHtml(scoreMetaParts.join(" · "))}</div>`
+      : "";
+
+    const uncertainReasonMap = {
+      partial_rounds: "未满 3 轮精排",
+      borderline_rank: "目标排名处于 #4~#5 边界",
+      low_separation: "Top1/Top2 分差与概率分离度不足"
+    };
+    const uncertainReasonText = h.verdict === "uncertain" && h.uncertain_reason
+      ? (uncertainReasonMap[h.uncertain_reason] || String(h.uncertain_reason))
+      : "";
+    const uncertainReasonHtml = uncertainReasonText
+      ? `<div style="font-size:11.5px;color:var(--warning);font-weight:500">待复核原因：${escapeHtml(uncertainReasonText)}（暂不自动降权或移出 API 池）</div>`
+      : "";
+
+    const anomalyLabelMap = {
+      non_ascii: "非 ASCII 乱码",
+      alpha_token: "字母/单词混入",
+      out_of_range: "整数越界",
+      shortfall: "长度不足"
+    };
+    const avgReasoning = h.avg_reasoning_tokens !== null && h.avg_reasoning_tokens !== undefined && Number.isFinite(Number(h.avg_reasoning_tokens))
+      ? Number(h.avg_reasoning_tokens)
+      : null;
+    const avgElapsed = h.avg_elapsed_sec !== null && h.avg_elapsed_sec !== undefined && Number.isFinite(Number(h.avg_elapsed_sec))
+      ? Number(h.avg_elapsed_sec)
+      : null;
+    const anomalyCount = Number(h.format_anomaly_count || 0);
+    const anomalyDetails = Array.isArray(h.format_anomaly_details)
+      ? h.format_anomaly_details.map((code) => anomalyLabelMap[code] || String(code))
+      : [];
+    const telemetryWarn = Boolean((avgReasoning !== null && avgReasoning >= 60) || anomalyCount > 0);
+    const perTurnReasoning = Array.isArray(h.per_turn_reasoning_tokens) && h.per_turn_reasoning_tokens.length
+      ? `各轮推理：[${h.per_turn_reasoning_tokens.join(", ")}] tok`
+      : "";
+    const perTurnElapsed = Array.isArray(h.per_turn_elapsed_sec) && h.per_turn_elapsed_sec.length
+      ? `各轮耗时：[${h.per_turn_elapsed_sec.join(", ")}]s`
+      : "";
+    const perTurnMeta = [perTurnReasoning, perTurnElapsed].filter(Boolean).join(" · ");
+    const telemetryBoxStyle = telemetryWarn
+      ? "padding:10px 12px;border-radius:10px;background:var(--warning-soft);border:1px solid var(--warning-border);display:flex;flex-direction:column;gap:4px;"
+      : "padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:4px;";
+    const telemetryHtml = (h.verdict && h.verdict !== "unchecked")
+      ? `
+        <div style="${telemetryBoxStyle}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span style="font-size:12px;font-weight:600;color:${telemetryWarn ? "var(--warning)" : "var(--text-primary)"}">非指纹辅助遥测</span>
+            ${telemetryWarn ? '<span class="pill pill-warning">辅助指标偏高</span>' : ""}
+          </div>
+          <div class="tabular" style="font-size:12px;color:${telemetryWarn ? "var(--text-primary)" : "var(--text-secondary)"}">
+            单轮平均推理 ${avgReasoning !== null ? escapeHtml(avgReasoning) : "--"} tok · 单轮平均耗时 ${avgElapsed !== null ? escapeHtml(avgElapsed) : "--"}s · 格式异常 ${anomalyCount} 次${anomalyDetails.length ? `（${escapeHtml(anomalyDetails.join(" / "))}）` : ""}
+          </div>
+          ${perTurnMeta ? `<div class="tabular" style="font-size:11px;color:var(--text-muted)">${escapeHtml(perTurnMeta)}</div>` : ""}
+          ${telemetryWarn ? '<div style="font-size:11.5px;color:var(--warning);font-weight:500">辅助遥测偏高，疑似存在静默路由或输出异常</div>' : ""}
+        </div>
+      `
+      : "";
+
     openModal({
       title: `指纹检测详情 · ${label}`,
       confirmText: isApiMode ? "发起网关抽检" : "立即重新检测",
@@ -2466,10 +2573,13 @@
           <div class="tabular" style="font-size:12px;color:var(--text-secondary)">
             目标模型：<strong class="mono">${escapeHtml(h.target_model || "gpt-6.3-astra")}</strong>${h.target_rank ? ` (排名 #${h.target_rank})` : ""} · 探针 ${h.probes_used || 0}/${h.probes_sent || 0} 轮 · 输出 ${h.output_tokens || 0} tok · ${h.elapsed_sec ?? "--"}s
           </div>
+          ${engineMetaHtml}
           ${gwLine}
-          ${h.margin !== null && h.margin !== undefined ? `<div class="tabular" style="font-size:11.5px;color:var(--text-muted)">Top1-Top2 分差：${escapeHtml(h.margin)}${h.supplemental_top1 ? ` · ModelTrace 辅检：${escapeHtml(h.supplemental_top1)}` : ""}</div>` : ""}
+          ${scoreMetaHtml}
+          ${uncertainReasonHtml}
           ${h.error ? `<div style="font-size:12px;color:var(--critical)">说明：${escapeHtml(h.error)}</div>` : ""}
         </div>
+        ${telemetryHtml}
         <div>
           <div style="font-size:12px;font-weight:600;margin-bottom:6px;color:var(--text-primary)">参考库 Top-3 行为指纹匹配</div>
           ${candsHtml}
@@ -2816,7 +2926,12 @@
         const sub = document.getElementById("pool-sync-subtitle");
         if (sub && state.snapshot.last_sync_at) {
           const interval = Math.round(Number((state.snapshot.config && state.snapshot.config.cockpit_sync_interval_sec) || 30));
-          sub.textContent = `每 ${interval}s 自动同步本地缓存 · 零额外 API 请求 · 上次同步 ${formatRelativePast(state.snapshot.last_sync_at)}`;
+          const cm = state.snapshot.cockpit_mode || {};
+          const isApiMode = cm.mode === "api_gateway";
+          const apiNote = isApiMode
+            ? ` · ${cm.last_sync_summary || `API 池已自动维护 (${cm.api_member_count ?? 0} 个不降智号)`}`
+            : "";
+          sub.textContent = `每 ${interval}s 自动同步本地缓存 · 上次同步 ${formatRelativePast(state.snapshot.last_sync_at)}${apiNote}`;
         }
       }
     }, 15000);

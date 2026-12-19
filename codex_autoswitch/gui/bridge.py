@@ -9,6 +9,7 @@ Zero HTTP proxy, zero OpenAI traffic interception:
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -33,6 +34,7 @@ from ..cockpit import (
     compute_desired_api_pool_ids,
     detect_cockpit_mode,
     is_quota_eligible,
+    is_real_account_id,
     mask_email,
 )
 from ..codex_monitor import CodexMonitor, ThreadActivity
@@ -132,6 +134,23 @@ def _degradation_ttl_sec(cfg: AppConfig) -> float:
     return max(0, int(getattr(cfg, "degradation_cache_ttl_min", 0))) * 60.0
 
 
+def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    """Return True if `fn` accepts `kwarg_name` as a keyword argument (or `**kwargs`)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def _format_account_health(
     raw: Optional[dict[str, Any]],
     *,
@@ -151,10 +170,24 @@ def _format_account_health(
             "predicted_label": None,
             "top_candidates": [],
             "supplemental_top1": None,
+            "supplemental_target_supported": None,
             "margin": None,
+            "decision": None,
+            "engine_mode": None,
+            "wasm_rerank_applied": False,
+            "top1_probability": None,
+            "uncertain_reason": None,
+            "probe_profile": None,
             "probes_used": 0,
             "probes_sent": 0,
             "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "avg_reasoning_tokens": None,
+            "avg_elapsed_sec": None,
+            "per_turn_reasoning_tokens": [],
+            "per_turn_elapsed_sec": [],
+            "format_anomaly_count": 0,
+            "format_anomaly_details": [],
             "elapsed_sec": None,
             "checked_at": None,
             "source": None,
@@ -192,10 +225,24 @@ def _format_account_health(
         "predicted_label": raw.get("predicted_label"),
         "top_candidates": list(raw.get("top_candidates") or [])[:3],
         "supplemental_top1": raw.get("supplemental_top1"),
+        "supplemental_target_supported": raw.get("supplemental_target_supported"),
         "margin": raw.get("margin"),
+        "decision": raw.get("decision"),
+        "engine_mode": raw.get("engine_mode"),
+        "wasm_rerank_applied": bool(raw.get("wasm_rerank_applied", False)),
+        "top1_probability": raw.get("top1_probability"),
+        "uncertain_reason": raw.get("uncertain_reason"),
+        "probe_profile": raw.get("probe_profile"),
         "probes_used": int(raw.get("probes_used") or 0),
         "probes_sent": int(raw.get("probes_sent") or 0),
         "output_tokens": int(raw.get("output_tokens") or 0),
+        "reasoning_tokens": int(raw.get("reasoning_tokens") or 0),
+        "avg_reasoning_tokens": raw.get("avg_reasoning_tokens"),
+        "avg_elapsed_sec": raw.get("avg_elapsed_sec"),
+        "per_turn_reasoning_tokens": list(raw.get("per_turn_reasoning_tokens") or []),
+        "per_turn_elapsed_sec": list(raw.get("per_turn_elapsed_sec") or []),
+        "format_anomaly_count": int(raw.get("format_anomaly_count") or 0),
+        "format_anomaly_details": list(raw.get("format_anomaly_details") or [])[:6],
         "elapsed_sec": raw.get("elapsed_sec"),
         "checked_at": float(checked_at) if checked_at is not None else None,
         "source": raw.get("source"),
@@ -594,7 +641,7 @@ class AppBackend:
 
         ttl_sec = _degradation_ttl_sec(cfg)
         target_model = str(cfg.degradation_target_model or "gpt-6.3-astra")
-        health_counts = {"healthy": 0, "near": 0, "degraded": 0, "unchecked": 0}
+        health_counts = {"healthy": 0, "near": 0, "uncertain": 0, "degraded": 0, "unchecked": 0}
         degraded_ids: set[str] = set()
         verified_ok_ids: set[str] = set()
         api_member_set = set(self._api_service_members)
@@ -645,6 +692,8 @@ class AppBackend:
                 elif health_obj["verdict"] == "near":
                     health_counts["near"] += 1
                     verified_ok_ids.add(acc.id)
+                elif health_obj["verdict"] == "uncertain":
+                    health_counts["uncertain"] += 1
                 elif health_obj["verdict"] == "mismatch":
                     health_counts["degraded"] += 1
                     degraded_ids.add(acc.id)
@@ -1545,7 +1594,7 @@ class AppBackend:
 
     def _schedule_post_switch_probe(self, account_id: str) -> None:
         aid = str(account_id or "").strip()
-        if not aid:
+        if not is_real_account_id(aid):
             return
         with self._lock:
             cfg = AppConfig.from_dict(self._config.to_dict())
@@ -1600,6 +1649,8 @@ class AppBackend:
 
         candidates: list[tuple[int, float, int, str]] = []
         for acc in accounts:
+            if not is_real_account_id(acc.id):
+                continue
             if not self._is_account_in_pool(acc.id, cfg):
                 continue
             q = quotas.get(acc.id)
@@ -1651,11 +1702,13 @@ class AppBackend:
         self._notify_ui(snap)
 
         def _worker() -> None:
+            raw_original_bound_id: Optional[str] = None
             original_bound_id: Optional[str] = None
             switched_away = False
             cockpit: Optional[CockpitClient] = None
             done_count = 0
             match_count = 0
+            uncertain_count = 0
             degraded_count = 0
             err_count = 0
             interrupted_reason: Optional[str] = None
@@ -1668,32 +1721,50 @@ class AppBackend:
                 cockpit = self._make_cockpit(cfg)
                 if cockpit is not None:
                     try:
-                        original_bound_id = cockpit.codex_status().bound_account_id
+                        raw_original_bound_id = cockpit.codex_status().bound_account_id
                     except Exception:
-                        original_bound_id = self._current_account_id
+                        raw_original_bound_id = self._current_account_id
                 else:
-                    original_bound_id = self._current_account_id
+                    raw_original_bound_id = self._current_account_id
+
+                raw_bound_clean = str(raw_original_bound_id or "").strip()
+                if is_real_account_id(raw_original_bound_id):
+                    original_bound_id = raw_bound_clean
+                else:
+                    original_bound_id = None
 
                 state_store = self._make_state_store(cfg)
                 active_bound_id = original_bound_id
+                probe_profile = str(getattr(cfg, "degradation_probe_profile", "review") or "review")
 
                 for idx, aid in enumerate(account_ids):
                     if self._probe_stop_event.is_set():
                         interrupted_reason = "已手动停止巡检"
                         break
 
+                    if not is_real_account_id(aid):
+                        self._logger.warning("Skipping degradation probe for pseudo/invalid account ID: %r", aid)
+                        continue
+
                     with self._lock:
                         label = self._account_label_locked(aid)
                         self._probe_current_account_id = aid
                         self._probe_progress_done = idx
                         self._probe_round_done = 0
-                        self._probe_round_total = 2
+                        self._probe_round_total = 3
                         self._probe_message = f"正在检测 ({idx + 1}/{len(account_ids)}) {label}…"
                         s = self._build_snapshot_locked()
                     self._notify_ui(s)
 
                     need_switch = bool(active_bound_id != aid)
                     if need_switch:
+                        if raw_bound_clean == "__api_service__":
+                            interrupted_reason = (
+                                "检测到 Cockpit 处于 API 网关接管状态（__api_service__），"
+                                "已跳过静默切号检测以免破坏网关绑定"
+                            )
+                            self._logger.warning(interrupted_reason)
+                            break
                         if not allow_switch:
                             self._logger.info("Skipping post-switch probe for %s (account changed)", aid)
                             continue
@@ -1727,18 +1798,23 @@ class AppBackend:
                         self._notify_ui(s_r)
 
                     try:
-                        res = prober.probe_current_account(
-                            target_model=cfg.degradation_target_model,
-                            reasoning_effort=cfg.degradation_reasoning_effort,
-                            source=mode,
-                            stop_event=self._probe_stop_event,
-                            on_progress=_on_round,
-                        )
+                        probe_kwargs: dict[str, Any] = {
+                            "target_model": cfg.degradation_target_model,
+                            "reasoning_effort": cfg.degradation_reasoning_effort,
+                            "source": mode,
+                            "stop_event": self._probe_stop_event,
+                            "on_progress": _on_round,
+                        }
+                        if _supports_kwarg(prober.probe_current_account, "probe_profile"):
+                            probe_kwargs["probe_profile"] = probe_profile
+                        res = prober.probe_current_account(**probe_kwargs)
                         state_store.record_account_health(aid, res)
                         done_count += 1
                         verdict = str(res.get("verdict") or "")
                         if verdict in ("match", "near"):
                             match_count += 1
+                        elif verdict == "uncertain":
+                            uncertain_count += 1
                         elif verdict == "mismatch":
                             degraded_count += 1
                         else:
@@ -1794,24 +1870,33 @@ class AppBackend:
                 interrupted_reason = f"检测失败：{safe_err}"
                 self._logger.error("Degradation probe worker error: %s", safe_err)
             finally:
-                # CRITICAL: Always restore the originally bound account if we switched during scan!
-                if switched_away and original_bound_id and cockpit is not None:
-                    try:
-                        self._logger.info(
-                            "Restoring originally bound account %s after degradation scan",
-                            original_bound_id,
-                        )
-                        cockpit.switch_account(original_bound_id, launch=False)
-                    except Exception as exc:
-                        self._logger.error(
-                            "Failed to restore original account %s after scan: %s",
-                            original_bound_id,
-                            _sanitize_text(str(exc)),
+                # CRITICAL: Always restore the originally bound account if we switched during scan,
+                # but NEVER attempt to switch back to a pseudo/placeholder ID like `__api_service__`!
+                if switched_away and cockpit is not None:
+                    if is_real_account_id(original_bound_id):
+                        try:
+                            self._logger.info(
+                                "Restoring originally bound account %s after degradation scan",
+                                original_bound_id,
+                            )
+                            cockpit.switch_account(str(original_bound_id), launch=False)
+                        except Exception as exc:
+                            self._logger.error(
+                                "Failed to restore original account %s after scan: %s",
+                                original_bound_id,
+                                _sanitize_text(str(exc)),
+                            )
+                    else:
+                        self._logger.warning(
+                            "Skipped restoring original account after degradation scan: initial bound ID was non-real/placeholder (%r)",
+                            raw_original_bound_id,
                         )
 
                 summary_parts = [f"已完成 {done_count}/{len(account_ids)}"]
                 if match_count:
                     summary_parts.append(f"满血/相近 {match_count}")
+                if uncertain_count:
+                    summary_parts.append(f"边界待复核 {uncertain_count}")
                 if degraded_count:
                     summary_parts.append(f"疑似降智 {degraded_count}")
                 if err_count:
@@ -1939,6 +2024,7 @@ class AppBackend:
         def _worker() -> None:
             scored_count = 0
             match_count = 0
+            uncertain_count = 0
             degraded_count = 0
             err_count = 0
             evicted_count = 0
@@ -1950,6 +2036,7 @@ class AppBackend:
                 if prober is None:
                     raise RuntimeError("未找到 codex.exe，无法运行 API 网关无干扰抽检")
                 state_store = self._make_state_store(cfg)
+                probe_profile = str(getattr(cfg, "degradation_probe_profile", "review") or "review")
 
                 def _on_turn(ev: dict[str, Any]) -> None:
                     phase = str(ev.get("phase") or "")
@@ -1967,25 +2054,34 @@ class AppBackend:
                             self._probe_message = f"API 网关无干扰抽检 · 发送第 {rnd}/{cap} 轮探针…"
                         elif phase == "attributed":
                             bc = int(ev.get("bucket_count") or 1)
-                            self._probe_message = f"API 网关抽检 ({rnd}/{cap}) · 日志归因至 {lbl}（样本 {bc}/2）"
+                            self._probe_message = f"API 网关抽检 ({rnd}/{cap}) · 日志归因至 {lbl}（已采集 {bc} 轮样本）"
                         elif phase == "redundant":
                             self._probe_message = f"API 网关抽检 ({rnd}/{cap}) · 路由至已测账号 {lbl}"
                         elif phase == "unattributed":
                             self._probe_message = f"API 网关抽检 ({rnd}/{cap}) · 等待本地日志归因…"
                         elif phase == "scored":
                             v = str(ev.get("verdict") or "")
-                            v_txt = "疑似降智" if v == "mismatch" else ("满血/相近" if v in ("match", "near") else "异常")
+                            if v == "mismatch":
+                                v_txt = "疑似降智"
+                            elif v in ("match", "near"):
+                                v_txt = "满血/相近"
+                            elif v == "uncertain":
+                                v_txt = "边界待复核"
+                            else:
+                                v_txt = "异常"
                             self._probe_message = f"API 网关抽检 ({rnd}/{cap}) · {lbl} 结论：{v_txt}"
                         s_t = self._build_snapshot_locked()
                     self._notify_ui(s_t)
 
                 def _on_account_scored(aid: str, rec: dict[str, Any]) -> None:
-                    nonlocal scored_count, match_count, degraded_count, err_count, evicted_count
+                    nonlocal scored_count, match_count, uncertain_count, degraded_count, err_count, evicted_count
                     state_store.record_account_health(aid, rec)
                     scored_count += 1
                     verdict = str(rec.get("verdict") or "")
                     if verdict in ("match", "near"):
                         match_count += 1
+                    elif verdict == "uncertain":
+                        uncertain_count += 1
                     elif verdict == "mismatch":
                         degraded_count += 1
                     else:
@@ -2020,20 +2116,22 @@ class AppBackend:
                         snap_now = synced_now if synced_now is not None else self._build_snapshot_locked()
                     self._notify_ui(snap_now)
 
-                sweep = prober.probe_via_api_gateway(
-                    attributor,
-                    target_model=cfg.degradation_target_model,
-                    reasoning_effort=cfg.degradation_reasoning_effort,
-                    source=mode,
-                    max_rounds=max_rounds,
-                    target_accounts_goal=target_accounts_goal,
-                    known_pool_ids=api_members,
-                    skip_already_tested_ids=skip_ids,
-                    inter_turn_delay_sec=min(4.0, max(1.0, float(cfg.degradation_scan_delay_sec) * 0.25)),
-                    stop_event=self._probe_stop_event,
-                    on_turn=_on_turn,
-                    on_account_scored=_on_account_scored,
-                )
+                gw_kwargs: dict[str, Any] = {
+                    "target_model": cfg.degradation_target_model,
+                    "reasoning_effort": cfg.degradation_reasoning_effort,
+                    "source": mode,
+                    "max_rounds": max_rounds,
+                    "target_accounts_goal": target_accounts_goal,
+                    "known_pool_ids": api_members,
+                    "skip_already_tested_ids": skip_ids,
+                    "inter_turn_delay_sec": min(4.0, max(1.0, float(cfg.degradation_scan_delay_sec) * 0.25)),
+                    "stop_event": self._probe_stop_event,
+                    "on_turn": _on_turn,
+                    "on_account_scored": _on_account_scored,
+                }
+                if _supports_kwarg(prober.probe_via_api_gateway, "probe_profile"):
+                    gw_kwargs["probe_profile"] = probe_profile
+                sweep = prober.probe_via_api_gateway(attributor, **gw_kwargs)
                 rounds_sent = int(sweep.get("rounds_sent") or 0)
                 stop_note = sweep.get("error") or sweep.get("stop_reason")
             except Exception as exc:
@@ -2044,6 +2142,8 @@ class AppBackend:
                 parts = [f"API 网关抽检：已测 {scored_count} 个（共 {rounds_sent} 轮）"]
                 if match_count:
                     parts.append(f"满血/相近 {match_count}")
+                if uncertain_count:
+                    parts.append(f"边界待复核 {uncertain_count}")
                 if degraded_count:
                     evict_txt = f"（已自动移出 API 池 {evicted_count} 个）" if evicted_count else ""
                     parts.append(f"疑似降智 {degraded_count}{evict_txt}")
@@ -2169,6 +2269,8 @@ class AppBackend:
             aid = explicit_id or (current_id or "")
             if not aid:
                 return _err("未指定账号且当前未检测到绑定账号")
+            if not is_real_account_id(aid):
+                return _err("当前绑定状态为系统占位 ID，无法直接单号探测")
 
             if not force:
                 rec = self._make_state_store(cfg).get_account_health(aid)
@@ -2339,11 +2441,39 @@ class AppBackend:
                     else []
                 )
 
+                avalanche_guard_summary: Optional[str] = None
+                if (
+                    cfg.api_pool_remove_excluded
+                    and to_remove
+                    and len((current_set | set(to_add)) - set(to_remove)) == 0
+                    and len(desired_ids) == 0
+                    and len(current_members) > 0
+                    and len(degraded_ids) > 0
+                ):
+                    kept = [aid for aid in current_members if self._is_account_in_pool(aid, cfg)]
+                    if kept:
+                        kept_set = set(kept)
+                        to_remove = [aid for aid in to_remove if aid not in kept_set]
+                        avalanche_guard_summary = (
+                            f"防雪崩保护：所有勾选账号均疑似降智，已保留现有 {len(kept)} 个池内号避免 API 池清空"
+                        )
+                        if to_remove:
+                            avalanche_guard_summary += f"（仅移出非池内号 {len(to_remove)} 个）"
+                        self._logger.warning(
+                            "API pool anti-avalanche guard triggered (%s): keeping %d in-pool member(s) to avoid emptying pool (removing %d non-pool member(s))",
+                            reason,
+                            len(kept),
+                            len(to_remove),
+                        )
+
                 if not to_add and not to_remove:
                     with self._lock:
                         self._api_service_members = current_members
                         self._api_pool_last_sync_error = None
-                        if force:
+                        if avalanche_guard_summary is not None:
+                            self._api_pool_last_sync_at = now
+                            self._api_pool_last_sync_summary = avalanche_guard_summary
+                        elif force:
                             self._api_pool_last_sync_at = now
                             self._api_pool_last_sync_summary = (
                                 f"API 号池已是最新（共 {len(current_members)} 个健康入池账号）"
@@ -2356,13 +2486,16 @@ class AppBackend:
                     rem_fn(to_remove)
 
                 updated_members = list(list_fn())
-                parts = []
-                if to_add:
-                    parts.append(f"新增 {len(to_add)}")
-                if to_remove:
-                    parts.append(f"移出 {len(to_remove)}")
-                parts.append(f"当前池内 {len(updated_members)} 个")
-                summary = " · ".join(parts)
+                if avalanche_guard_summary is not None:
+                    summary = avalanche_guard_summary
+                else:
+                    parts = []
+                    if to_add:
+                        parts.append(f"新增 {len(to_add)}")
+                    if to_remove:
+                        parts.append(f"移出 {len(to_remove)}")
+                    parts.append(f"当前池内 {len(updated_members)} 个")
+                    summary = " · ".join(parts)
                 self._logger.info(
                     "Synced Cockpit API service pool (%s): +%d / -%d -> %d member(s)",
                     reason,

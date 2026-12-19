@@ -677,6 +677,15 @@
                 <input type="number" step="1" min="2" max="120" name="degradation_scan_delay_sec" class="input tabular" />
                 <span class="field-hint">一键批量测试多号时自动叠加 0~5 秒随机抖动防风控</span>
               </label>
+
+              <label class="field field-full">
+                <span class="field-label">探针长度档位</span>
+                <select name="degradation_probe_profile" class="input">
+                  <option value="review">标准 3 轮 218/233/247（推荐 · 与参考库对齐）</option>
+                  <option value="quick128">极速 128 整数（省额度 · 边界易抖动）</option>
+                </select>
+                <span class="field-hint">默认采用标准 218/233/247 长度与参考库对齐，完整 3 轮后触发 WASM 精排；极速档位更省额度但边界样本易落入「边界待复核」</span>
+              </label>
             </div>
 
             <div class="switch-list">
@@ -719,7 +728,7 @@
               <label class="switch-row">
                 <div class="switch-copy">
                   <span class="switch-title">API 号池自动移出取消勾选或疑似降智账号</span>
-                  <span class="switch-desc">同步 API 号池时，自动移除被取消勾选或新测出疑似降智的成员</span>
+                  <span class="switch-desc">同步 API 号池时，自动移除被取消勾选或 3 轮精排确认疑似降智的成员（全池疑似降智时自动触发防雪崩保护，避免池子清零）</span>
                 </div>
                 <input type="checkbox" name="api_pool_remove_excluded" />
                 <span class="switch-track" aria-hidden="true"></span>

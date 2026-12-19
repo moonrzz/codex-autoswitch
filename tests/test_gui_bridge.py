@@ -14,6 +14,7 @@ from typing import Any, Optional
 from codex_autoswitch.cockpit import (
     AccountQuota,
     CockpitAccount,
+    CockpitModeStatus,
     CodexStatus,
     QuotaWindow,
     SwitchResult,
@@ -194,6 +195,7 @@ class TestPoolModeAndConfigPersistence(unittest.TestCase):
                 cockpit_sync_interval_sec=45.0,
                 minimize_to_tray=False,
                 ui_theme="light",
+                degradation_probe_profile="quick128",
             )
             save_config(cfg, cfg_path)
             loaded = load_config(cfg_path)
@@ -202,6 +204,12 @@ class TestPoolModeAndConfigPersistence(unittest.TestCase):
             self.assertEqual(loaded.cockpit_sync_interval_sec, 45.0)
             self.assertFalse(loaded.minimize_to_tray)
             self.assertEqual(loaded.ui_theme, "light")
+            self.assertEqual(loaded.degradation_probe_profile, "quick128")
+            self.assertEqual(loaded.degradation_cache_ttl_min, 0)
+
+        self.assertEqual(AppConfig().degradation_probe_profile, "review")
+        self.assertEqual(AppConfig().degradation_cache_ttl_min, 0)
+        self.assertEqual(AppConfig(degradation_probe_profile="invalid_profile").degradation_probe_profile, "review")
 
         with self.assertRaises(ValueError):
             AppConfig(pool_mode="invalid_mode")
@@ -283,6 +291,7 @@ class TestAppBackendBridge(unittest.TestCase):
             check_uri_fn=lambda: {"registered": True, "handler_type": "msix_protocol"},
             find_codex_cli_fn=lambda _o: Path(td) / "codex.exe",
             doctor_fn=lambda _c: {"ok": True, "checks": [], "accounts": [1, 2, 3]},
+            mode_detector_fn=lambda _c: CockpitModeStatus(mode="single_account"),
             time_fn=clk,
             open_folder_fn=lambda p: folders.append(p),
             account_refresh_cooldown_sec=15.0,
@@ -472,24 +481,33 @@ class TestAppBackendBridge(unittest.TestCase):
                 backend.sync_now()
                 backend.set_pool_selection("manual", ["acc_2"])
 
-                # Update config
+                # Update config (including degradation_probe_profile)
                 upd = backend.update_config(
-                    {"max_switches_per_hour": 5, "ui_theme": "light", "continue_prompt": "继续推进"}
+                    {
+                        "max_switches_per_hour": 5,
+                        "ui_theme": "light",
+                        "continue_prompt": "继续推进",
+                        "degradation_probe_profile": "quick128",
+                    }
                 )
                 self.assertTrue(upd["ok"])
                 self.assertEqual(upd["data"]["config"]["max_switches_per_hour"], 5)
                 self.assertEqual(upd["data"]["config"]["ui_theme"], "light")
+                self.assertEqual(upd["data"]["config"]["degradation_probe_profile"], "quick128")
                 self.assertEqual(load_config(cfg_path).continue_prompt, "继续推进")
+                self.assertEqual(load_config(cfg_path).degradation_probe_profile, "quick128")
 
                 # Unknown key rejected
                 bad = backend.update_config({"nonexistent_field": 123})
                 self.assertFalse(bad["ok"])
 
-                # Reset defaults preserves manual pool selection
+                # Reset defaults preserves manual pool selection & restores review profile + TTL=0
                 rst = backend.reset_config_defaults()
                 self.assertTrue(rst["ok"])
                 self.assertEqual(rst["data"]["config"]["max_switches_per_hour"], 3)
                 self.assertEqual(rst["data"]["config"]["ui_theme"], "dark")
+                self.assertEqual(rst["data"]["config"]["degradation_probe_profile"], "review")
+                self.assertEqual(rst["data"]["config"]["degradation_cache_ttl_min"], 0)
                 self.assertEqual(rst["data"]["config"]["pool_mode"], "manual")
                 self.assertEqual(rst["data"]["config"]["allowed_account_ids"], ["acc_2"])
 

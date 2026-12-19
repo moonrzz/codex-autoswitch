@@ -283,7 +283,12 @@ class StateStore:
         ttl_sec: float = 0.0,
         target_model: str = "gpt-6.3-astra",
     ) -> set[str]:
-        """Return account IDs with an active suspected-degradation (`mismatch`) verdict.
+        """Return account IDs with an active confirmed suspected-degradation (`mismatch`) verdict.
+
+        Only strictly confirmed `verdict == "mismatch"` entries are returned here.
+        Borderline or low-confidence `uncertain` results (as well as `match`, `near`,
+        `unchecked`, `error`, etc.) are intentionally excluded so they are never
+        deprioritized during account selection or evicted from the API pool.
 
         When `ttl_sec <= 0` (the default), results remain valid indefinitely until
         the user manually re-tests the account or clears the health cache.
