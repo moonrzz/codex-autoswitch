@@ -2701,6 +2701,12 @@
     if (watcherBtn) watcherBtn.addEventListener("click", handleWatcherToggle);
 
     // Sync & Refresh & Degradation buttons
+    document.getElementById("btn-open-totp-helper")?.addEventListener("click", async () => {
+      const res = await callApi("open_totp_helper");
+      if (!res.ok) {
+        showToast(res.error || "无法打开 2FA 置顶录入助手", "warning", 3500);
+      }
+    });
     document.getElementById("btn-sync-now")?.addEventListener("click", handleSyncNow);
     document.getElementById("btn-refresh-pool")?.addEventListener("click", handleRefreshPoolQuotas);
     document.getElementById("btn-refresh-threads")?.addEventListener("click", handleSyncNow);

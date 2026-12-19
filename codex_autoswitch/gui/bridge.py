@@ -328,6 +328,7 @@ class AppBackend:
         # Window & tray callbacks (set by app.py)
         self._window: Any = None
         self._on_state_change: Optional[Callable[[dict[str, Any]], None]] = None
+        self._on_open_totp_helper: Optional[Callable[[], None]] = None
 
         # Cached snapshot state
         self._cockpit_connected: bool = False
@@ -538,10 +539,12 @@ class AppBackend:
         self,
         window: Any,
         on_state_change: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_open_totp_helper: Optional[Callable[[], None]] = None,
     ) -> None:
         with self._lock:
             self._window = window
             self._on_state_change = on_state_change
+            self._on_open_totp_helper = on_open_totp_helper
 
     attach_window._serializable = False  # type: ignore[attr-defined]
 
@@ -598,6 +601,7 @@ class AppBackend:
         with self._lock:
             self._window = None
             self._on_state_change = None
+            self._on_open_totp_helper = None
             logger = logging.getLogger("codex_autoswitch")
             if self._ring_handler in logger.handlers:
                 logger.removeHandler(self._ring_handler)
@@ -2538,5 +2542,17 @@ class AppBackend:
                 return _err("当前没有可同步的账号或 Cockpit CLI 不支持 api-service")
             self._notify_ui(snapshot)
             return _ok(snapshot)
+        except Exception as exc:
+            return _err(exc)
+
+    def open_totp_helper(self) -> dict[str, Any]:
+        """Open or focus the always-on-top pure-memory 2FA stream-copy helper window."""
+        try:
+            with self._lock:
+                cb = self._on_open_totp_helper
+            if cb is None:
+                return _err("当前运行环境不支持弹出 2FA 置顶录入窗口（请通过桌面助手启动）")
+            cb()
+            return _ok({"opened": True})
         except Exception as exc:
             return _err(exc)

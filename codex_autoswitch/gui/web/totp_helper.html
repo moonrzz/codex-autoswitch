@@ -1,0 +1,714 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>2FA 置顶录入助手 · Codex</title>
+  <style>
+    :root,
+    [data-theme="dark"] {
+      --bg-canvas: #0b0f17;
+      --bg-surface: #111723;
+      --bg-elevated: #161e2e;
+      --bg-input: #0d131f;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.15);
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent: #38bdf8;
+      --accent-strong: #0ea5e9;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --accent-border: rgba(56, 189, 248, 0.34);
+      --healthy: #10b981;
+      --healthy-soft: rgba(16, 185, 129, 0.14);
+      --healthy-border: rgba(16, 185, 129, 0.35);
+      --warning: #f59e0b;
+      --warning-soft: rgba(245, 158, 11, 0.14);
+      --warning-border: rgba(245, 158, 11, 0.35);
+      --critical: #f43f5e;
+      --critical-soft: rgba(244, 63, 94, 0.14);
+      --critical-border: rgba(244, 63, 94, 0.35);
+      --track-bg: rgba(148, 163, 184, 0.18);
+      color-scheme: dark;
+    }
+
+    [data-theme="light"] {
+      --bg-canvas: #f6f8fb;
+      --bg-surface: #ffffff;
+      --bg-elevated: #f1f5f9;
+      --bg-input: #f8fafc;
+      --border-subtle: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --accent: #0284c7;
+      --accent-strong: #0ea5e9;
+      --accent-soft: rgba(14, 165, 233, 0.1);
+      --accent-border: rgba(14, 165, 233, 0.3);
+      --healthy: #059669;
+      --healthy-soft: rgba(16, 185, 129, 0.12);
+      --healthy-border: rgba(16, 185, 129, 0.32);
+      --warning: #d97706;
+      --warning-soft: rgba(245, 158, 11, 0.12);
+      --warning-border: rgba(245, 158, 11, 0.32);
+      --critical: #e11d48;
+      --critical-soft: rgba(244, 63, 94, 0.1);
+      --critical-border: rgba(244, 63, 94, 0.3);
+      --track-bg: rgba(15, 23, 42, 0.1);
+      color-scheme: light;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    .helper-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    .helper-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .header-title {
+      font-weight: 700;
+      font-size: 13.5px;
+      white-space: nowrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+
+    .pill-ram {
+      background: var(--healthy-soft);
+      color: var(--healthy);
+      border-color: var(--healthy-border);
+    }
+
+    .pill-neutral {
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      border-color: var(--border-subtle);
+    }
+
+    .pill-accent {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent-border);
+    }
+
+    .pill-done {
+      background: var(--healthy-soft);
+      color: var(--healthy);
+      border-color: var(--healthy-border);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+    }
+
+    .btn:active:not(:disabled) {
+      transform: scale(0.985);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-sm {
+      padding: 4px 8px;
+      font-size: 11.5px;
+      border-radius: 7px;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #0ea5e9, #0284c7);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: linear-gradient(135deg, #38bdf8, #0ea5e9);
+      border-color: #7dd3fc;
+      color: #ffffff;
+    }
+
+    .btn-healthy {
+      background: linear-gradient(135deg, #10b981, #059669);
+      border-color: rgba(16, 185, 129, 0.5);
+      color: #ffffff;
+    }
+
+    .btn-healthy:hover:not(:disabled) {
+      background: linear-gradient(135deg, #34d399, #10b981);
+      color: #ffffff;
+    }
+
+    .btn-danger-ghost {
+      background: transparent;
+      border-color: var(--critical-border);
+      color: var(--critical);
+    }
+
+    .btn-danger-ghost:hover:not(:disabled) {
+      background: var(--critical-soft);
+      border-color: var(--critical);
+    }
+
+    .btn-pin.is-pinned {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+
+    .helper-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      padding: 12px;
+    }
+
+    .hidden { display: none !important; }
+
+    .mono {
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Paste panel */
+    .paste-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 12.5px;
+      margin-bottom: 6px;
+    }
+
+    .paste-textarea {
+      width: 100%;
+      min-height: 92px;
+      resize: vertical;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-input);
+      color: var(--text-primary);
+      padding: 8px 10px;
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.5;
+      outline: none;
+      user-select: text;
+    }
+
+    .paste-textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .paste-hint {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin: 6px 0 8px;
+    }
+
+    .paste-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .paste-actions .btn-primary {
+      flex: 1;
+    }
+
+    .error-box {
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: var(--critical-soft);
+      border: 1px solid var(--critical-border);
+      color: var(--critical);
+      font-size: 11.5px;
+      line-height: 1.45;
+    }
+
+    /* Active queue card */
+    .queue-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+
+    .queue-nav-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .account-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .account-email-text {
+      font-size: 13.5px;
+      font-weight: 700;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      user-select: text;
+    }
+
+    .stream-cta {
+      width: 100%;
+      padding: 11px 12px;
+      font-size: 13.5px;
+      font-weight: 700;
+      border-radius: 10px;
+      margin-bottom: 8px;
+    }
+
+    .status-strip {
+      min-height: 20px;
+      font-size: 11.5px;
+      color: var(--accent);
+      text-align: center;
+      margin-bottom: 8px;
+    }
+
+    .status-strip.is-warn { color: var(--warning); }
+    .status-strip.is-ok { color: var(--healthy); }
+    .status-strip.is-err { color: var(--critical); }
+
+    .steps-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .step-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .step-row.is-active {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+    }
+
+    .step-row.is-copied {
+      border-color: var(--healthy-border);
+    }
+
+    .step-left {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .step-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-weight: 600;
+    }
+
+    .kbd {
+      display: inline-block;
+      padding: 0 4px;
+      border-radius: 4px;
+      border: 1px solid var(--border-strong);
+      font-size: 10px;
+      color: var(--text-muted);
+      background: var(--bg-surface);
+    }
+
+    .step-value {
+      font-size: 12.5px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .totp-block {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 9px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+    }
+
+    .totp-block.is-active {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+    }
+
+    .totp-block.is-copied {
+      border-color: var(--healthy-border);
+    }
+
+    .totp-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .totp-code-btn {
+      background: transparent;
+      border: none;
+      padding: 0;
+      margin: 0;
+      color: var(--text-primary);
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: 3px;
+      cursor: pointer;
+      text-align: left;
+    }
+
+    .totp-code-btn:hover {
+      color: var(--accent);
+    }
+
+    .totp-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .totp-track {
+      width: 100%;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--track-bg);
+      overflow: hidden;
+    }
+
+    .totp-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--healthy);
+      transition: width 0.22s linear, background 0.2s ease;
+    }
+
+    .totp-fill.tone-warn { background: var(--warning); }
+    .totp-fill.tone-crit { background: var(--critical); }
+
+    .next-code-btn {
+      border: 1px dashed var(--warning-border);
+      background: var(--warning-soft);
+      color: var(--warning);
+      border-radius: 6px;
+      padding: 2px 7px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .next-code-btn:hover {
+      border-style: solid;
+    }
+
+    /* Batch queue list */
+    .queue-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 118px;
+      overflow-y: auto;
+    }
+
+    .queue-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 8px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      cursor: pointer;
+      text-align: left;
+      width: 100%;
+    }
+
+    .queue-item.is-selected {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .queue-item.is-done {
+      opacity: 0.72;
+    }
+
+    .queue-item-email {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+
+    .tip-card {
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.5;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px dashed var(--border-strong);
+    }
+
+    .helper-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 14px;
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .footer-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="helper-shell">
+    <header class="helper-header">
+      <div class="header-left">
+        <span class="header-title">2FA 置顶录入助手</span>
+        <span class="pill pill-ram" title="密码与 2FA 密钥仅保存在内存中，关窗即销毁，绝不写入磁盘或日志">纯内存 · 不落盘</span>
+      </div>
+      <button id="btn-pin-toggle" class="btn btn-sm btn-pin is-pinned" type="button" title="切换窗口始终置顶">
+        <span id="pin-label">已置顶</span>
+      </button>
+    </header>
+
+    <main class="helper-body">
+      <!-- Paste / Parse Panel -->
+      <section id="paste-panel" class="card">
+        <div class="paste-label">
+          <span>粘贴账号信息（支持单条或批量多行）</span>
+          <button id="btn-collapse-paste" class="btn btn-sm hidden" type="button">收起</button>
+        </div>
+        <textarea
+          id="paste-input"
+          class="paste-textarea"
+          spellcheck="false"
+          autocomplete="off"
+          placeholder="每行一条，支持 ---- / Tab / | 分隔：&#10;user@example.com----password----BASE32TOTPSECRET&#10;（也支持无 2FA 的两段式或 otpauth:// 链接）"
+        ></textarea>
+        <div class="paste-hint">
+          解析后立即清空输入框；配合 Cockpit Tools「OAuth 授权 → 无痕窗口」使用，零自动化风控。
+        </div>
+        <div class="paste-actions">
+          <button id="btn-parse-replace" class="btn btn-primary" type="button">解析并开始流式复制 (Ctrl+Enter)</button>
+          <button id="btn-parse-append" class="btn hidden" type="button">追加队列</button>
+        </div>
+        <div id="parse-errors" class="error-box hidden"></div>
+      </section>
+
+      <!-- Active Stream Card -->
+      <section id="stream-panel" class="card hidden">
+        <div class="queue-nav">
+          <div class="queue-nav-left">
+            <button id="btn-prev-acc" class="btn btn-sm" type="button" title="上一个账号">‹</button>
+            <span id="queue-counter" class="pill pill-neutral tabular">第 1 / 1 个</span>
+            <button id="btn-next-acc" class="btn btn-sm" type="button" title="下一个账号">›</button>
+            <span id="done-counter" class="pill pill-done tabular hidden">已完成 0</span>
+          </div>
+          <button id="btn-show-paste" class="btn btn-sm" type="button">+ 粘贴</button>
+        </div>
+
+        <div class="account-title-row">
+          <span id="active-email" class="account-email-text mono" title="当前处理的账号邮箱">--</span>
+          <span id="active-status-pill" class="pill pill-accent">待授权</span>
+        </div>
+
+        <button id="btn-stream-cta" class="btn btn-primary stream-cta" type="button">
+          ① 一键复制邮箱 → 下一步密码
+        </button>
+
+        <div id="status-strip" class="status-strip" role="status">
+          快捷键：Space 流式下一步 · 1 邮箱 · 2 密码 · 3 实时 2FA
+        </div>
+
+        <div class="steps-stack">
+          <div id="step-row-email" class="step-row is-active">
+            <div class="step-left">
+              <div class="step-head">
+                <span class="kbd">1</span>
+                <span>步骤 1 · 邮箱</span>
+                <span id="mark-email" class="hidden" style="color:var(--healthy)">✓ 已复制</span>
+              </div>
+              <div id="val-email" class="step-value mono">--</div>
+            </div>
+            <button id="btn-copy-email" class="btn btn-sm" type="button">复制</button>
+          </div>
+
+          <div id="step-row-password" class="step-row">
+            <div class="step-left">
+              <div class="step-head">
+                <span class="kbd">2</span>
+                <span>步骤 2 · 密码</span>
+                <span id="mark-password" class="hidden" style="color:var(--healthy)">✓ 已复制</span>
+              </div>
+              <div class="step-value mono">••••••••••••</div>
+            </div>
+            <button id="btn-copy-password" class="btn btn-sm" type="button">复制</button>
+          </div>
+
+          <div id="step-row-totp" class="totp-block">
+            <div class="totp-top">
+              <div>
+                <div class="step-head">
+                  <span class="kbd">3</span>
+                  <span>步骤 3 · 实时 2FA 验证码</span>
+                  <span id="mark-totp" class="hidden" style="color:var(--healthy)">✓ 已复制</span>
+                </div>
+                <button id="totp-code-display" class="totp-code-btn mono tabular" type="button" title="点击复制当前 6 位验证码">--- ---</button>
+              </div>
+              <button id="btn-copy-totp" class="btn btn-sm" type="button">复制</button>
+            </div>
+            <div class="totp-track">
+              <div id="totp-progress-fill" class="totp-fill" style="width: 100%"></div>
+            </div>
+            <div class="totp-meta tabular">
+              <span id="totp-remaining-text">等待加载…</span>
+              <button id="btn-copy-next-totp" class="next-code-btn hidden" type="button">下一码 --- ---</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Batch Queue List (shown when >= 2 items) -->
+      <section id="queue-list-card" class="card hidden">
+        <div class="paste-label" style="margin-bottom:6px">
+          <span>批量队列（点击切换账号）</span>
+          <button id="btn-toggle-done" class="btn btn-sm" type="button">标记当前已完成</button>
+        </div>
+        <div id="queue-list" class="queue-list"></div>
+      </section>
+
+      <!-- Concise Usage Tip -->
+      <div class="tip-card">
+        用法：在 Cockpit Tools 点「OAuth 授权 → 无痕窗口」，依次按本窗顶部大按钮并切到浏览器 <span class="mono">Ctrl+V</span> 回车即可；授权完成点击下方「同步 Cockpit 新号」。
+      </div>
+    </main>
+
+    <footer class="helper-footer">
+      <div class="footer-left">
+        <button id="btn-sync-cockpit" class="btn btn-sm" type="button" title="立即刷新 Cockpit 账号列表以确认新号入库">
+          同步 Cockpit 新号
+        </button>
+        <span id="cockpit-count-pill" class="pill pill-neutral tabular">-- 号</span>
+      </div>
+      <button id="btn-clear-all" class="btn btn-sm btn-danger-ghost" type="button" title="立即销毁内存队列并清空剪贴板中的敏感密码/验证码">
+        清空销毁
+      </button>
+    </footer>
+  </div>
+
+  <script src="totp_helper.js"></script>
+</body>
+</html>

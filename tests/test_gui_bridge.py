@@ -574,6 +574,7 @@ class TestAppBackendBridge(unittest.TestCase):
                     "manual_switch",
                     "manual_wake",
                     "open_logs_folder",
+                    "open_totp_helper",
                     "probe_account",
                     "refresh_account_quota",
                     "refresh_modeldial_status",
@@ -589,6 +590,18 @@ class TestAppBackendBridge(unittest.TestCase):
                     "update_config",
                 }
                 self.assertEqual(set(exposed), expected)
+
+                # Verify open_totp_helper cleanly delegates to attached desktop window callback
+                unattached = backend.open_totp_helper()
+                self.assertFalse(unattached["ok"])
+                opened_helper = [0]
+                backend.attach_window(
+                    None,
+                    on_open_totp_helper=lambda: opened_helper.__setitem__(0, opened_helper[0] + 1),
+                )
+                attached = backend.open_totp_helper()
+                self.assertTrue(attached["ok"])
+                self.assertEqual(opened_helper[0], 1)
             finally:
                 backend.shutdown()
 
